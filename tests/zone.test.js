@@ -5,13 +5,17 @@ import {
   geohash,
   GH_PRECISION,
   normalizeCoords,
-  zoneKeyFromHint,
-  zoneKeyFromCoords,
+  normalizeDepotId,
+  zoneKeyFromDepot,
   coarseFromCoords,
   resolveZone,
 } from '../src/lib/zone.js';
 
 const ALPHABET = '0123456789bcdefghjkmnpqrstuvwxyz';
+
+// Реальный вектор из разбора HAR от 29.11.2026: адрес доставки, для которого
+// площадка сама отдала depotId 108603.
+const REAL = { lat: 55.11111, lon: 37.22222, depotId: '108603', gh6: 'ucf3x0', gh5: 'ucf3x' };
 
 test('geohash: известные векторы', () => {
   assert.equal(geohash(57.64911, 10.40744, 6), 'u4pruy');
@@ -29,6 +33,11 @@ test('geohash: независимые эталонные векторы', () => 
   assert.equal(geohash(45, -90, 5), 'f0000');
 });
 
+test('geohash: вектор реального адреса', () => {
+  assert.equal(geohash(REAL.lat, REAL.lon, 6), REAL.gh6);
+  assert.equal(geohash(REAL.lat, REAL.lon, 5), REAL.gh5);
+});
+
 test('geohash: длина и алфавит символов', () => {
   const hash = geohash(55.7558, 37.6173, 6);
   assert.equal(hash.length, 6);
@@ -43,11 +52,6 @@ test('geohash: мусорный вход → TypeError', () => {
   assert.throws(() => geohash(0, 0, 0), TypeError);
   assert.throws(() => geohash(0, 0, 13), TypeError);
   assert.throws(() => geohash(0, 0, 3.5), TypeError);
-});
-
-test('geohash: precision 0 и 13 → TypeError', () => {
-  assert.throws(() => geohash(0, 0, 0), TypeError);
-  assert.throws(() => geohash(0, 0, 13), TypeError);
 });
 
 test('GH_PRECISION', () => {
@@ -75,31 +79,76 @@ test('normalizeCoords: координата вне диапазона → TypeEr
   assert.throws(() => normalizeCoords(), TypeError);
 });
 
-test('zoneKeyFromHint', () => {
-  assert.equal(zoneKeyFromHint('lavka', '213'), 'lavka:213');
-  assert.equal(zoneKeyFromHint('  lavka  ', '  213  '), 'lavka:213');
-  assert.equal(zoneKeyFromHint('lavka', '   '), null);
-  assert.equal(zoneKeyFromHint('', '213'), null);
-  assert.equal(zoneKeyFromHint('lavka', null), null);
-  assert.equal(zoneKeyFromHint(null, '213'), null);
+test('normalizeDepotId: строка и число, ведущие пробелы срезаются', () => {
+  assert.equal(normalizeDepotId('108603'), '108603');
+  assert.equal(normalizeDepotId(108603), '108603'); // число → строка
+  assert.equal(normalizeDepotId('  108603  '), '108603');
+  assert.equal(normalizeDepotId('2024052301'), '2024052301');
+  assert.equal(normalizeDepotId('depot-1_2.3'), 'depot-1_2.3');
 });
 
-test('zoneKeyFromHint: приведение hint и строгая валидация', () => {
-  assert.equal(zoneKeyFromHint('lavka', 213), 'lavka:213'); // число → строка
-  assert.equal(zoneKeyFromHint('lavka', 'a b'), null); // пробел внутри
-  assert.equal(zoneKeyFromHint('lavka', 'x'.repeat(65)), null); // длиннее 64
-  assert.equal(zoneKeyFromHint('lavka', 'зона'), null); // не латиница
-  assert.equal(zoneKeyFromHint('lavka', 'lavka:213'), null); // двоеточие запрещено
-  assert.equal(zoneKeyFromHint('bad shop', '213'), null); // негодный shop
-  assert.equal(zoneKeyFromHint('lavka', NaN), null); // не-число и не-строка
+test('normalizeDepotId: мусор → null', () => {
+  assert.equal(normalizeDepotId(null), null);
+  assert.equal(normalizeDepotId(undefined), null);
+  assert.equal(normalizeDepotId(''), null);
+  assert.equal(normalizeDepotId('   '), null);
+  assert.equal(normalizeDepotId(NaN), null);
+  assert.equal(normalizeDepotId(Infinity), null);
+  assert.equal(normalizeDepotId({}), null);
+  assert.equal(normalizeDepotId('x'.repeat(65)), null); // длиннее 64
+  assert.equal(normalizeDepotId('склад'), null); // не латиница
+  assert.equal(normalizeDepotId('a b'), null); // пробел внутри
+  assert.equal(normalizeDepotId('108603:213'), null); // двоеточие запрещено
+  assert.equal(normalizeDepotId('108603@ucf3x0'), null); // @ запрещён — сломал бы формат
 });
 
-test('zoneKeyFromCoords', () => {
-  assert.equal(zoneKeyFromCoords(55.7558, 37.6173), 'gh6:ucfv0n');
+test('zoneKeyFromDepot: реальный вектор', () => {
+  assert.equal(
+    zoneKeyFromDepot('lavka', REAL.depotId, REAL.lat, REAL.lon),
+    `lavka:${REAL.depotId}@${REAL.gh6}`,
+  );
+});
+
+test('zoneKeyFromDepot: depotId числом даёт тот же ключ', () => {
+  assert.equal(
+    zoneKeyFromDepot('lavka', 108603, REAL.lat, REAL.lon),
+    zoneKeyFromDepot('lavka', REAL.depotId, REAL.lat, REAL.lon),
+  );
+});
+
+test('zoneKeyFromDepot: shop нормализуется по пробелам, негодный shop → null', () => {
+  assert.equal(
+    zoneKeyFromDepot('  lavka  ', REAL.depotId, REAL.lat, REAL.lon),
+    `lavka:${REAL.depotId}@${REAL.gh6}`,
+  );
+  assert.equal(zoneKeyFromDepot('', REAL.depotId, REAL.lat, REAL.lon), null);
+  assert.equal(zoneKeyFromDepot('bad shop', REAL.depotId, REAL.lat, REAL.lon), null);
+  assert.equal(zoneKeyFromDepot(null, REAL.depotId, REAL.lat, REAL.lon), null);
+});
+
+// Главное решение от 29.11.2026: ключ строго составной. Нет любой части — нет ключа.
+test('zoneKeyFromDepot: строго обе части — без depotId ключа нет', () => {
+  assert.equal(zoneKeyFromDepot('lavka', null, REAL.lat, REAL.lon), null);
+  assert.equal(zoneKeyFromDepot('lavka', '', REAL.lat, REAL.lon), null);
+  assert.equal(zoneKeyFromDepot('lavka', 'плохой id', REAL.lat, REAL.lon), null);
+});
+
+test('zoneKeyFromDepot: строго обе части — без координат ключа нет', () => {
+  assert.equal(zoneKeyFromDepot('lavka', REAL.depotId), null);
+  assert.equal(zoneKeyFromDepot('lavka', REAL.depotId, undefined, undefined), null);
+  assert.equal(zoneKeyFromDepot('lavka', REAL.depotId, null, null), null);
+  assert.equal(zoneKeyFromDepot('lavka', REAL.depotId, NaN, 37.22222), null);
+});
+
+test('zoneKeyFromDepot: координаты вне диапазона → null, без исключения', () => {
+  assert.equal(zoneKeyFromDepot('lavka', REAL.depotId, 91, 37.22222), null);
+  assert.equal(zoneKeyFromDepot('lavka', REAL.depotId, 55.11111, -181), null);
+  assert.equal(zoneKeyFromDepot('lavka', REAL.depotId, 200, 0), null);
 });
 
 test('coarseFromCoords: geohash5 и null без координат', () => {
   assert.equal(coarseFromCoords(55.7558, 37.6173), 'ucfv0');
+  assert.equal(coarseFromCoords(REAL.lat, REAL.lon), REAL.gh5);
   assert.equal(coarseFromCoords(null, 37.6173), null);
   assert.equal(coarseFromCoords(55.7558, undefined), null);
 });
@@ -110,53 +159,55 @@ test('coarseFromCoords: координата вне диапазона → null 
   assert.equal(coarseFromCoords(91, 0), null);
 });
 
-test('resolveZone: hint приоритетнее coords', () => {
-  const resolved = resolveZone({
-    shop: 'lavka',
-    hint: '213',
-    coords: { lat: 55.7558, lon: 37.6173 },
-  });
-  assert.equal(resolved.source, 'hint');
-  assert.equal(resolved.zkey, 'lavka:213');
+test('resolveZone: реальный вектор', () => {
+  assert.deepEqual(
+    resolveZone({
+      shop: 'lavka',
+      depotId: REAL.depotId,
+      coords: { lat: REAL.lat, lon: REAL.lon },
+    }),
+    { zkey: `lavka:${REAL.depotId}@${REAL.gh6}`, gh5Coarse: REAL.gh5, source: 'depot' },
+  );
 });
 
-test('resolveZone: координаты вне диапазона = отсутствуют, hint сохраняет приоритет', () => {
-  assert.deepEqual(resolveZone({ shop: 'lavka', hint: '213', coords: { lat: 200, lon: 0 } }), {
-    zkey: 'lavka:213',
-    gh5Coarse: null,
-    source: 'hint',
-  });
-  assert.equal(resolveZone({ shop: 'lavka', coords: { lat: 200, lon: 0 } }), null);
-});
-
-test('resolveZone: только coords → gh6 + gh5Coarse', () => {
-  const resolved = resolveZone({ shop: 'lavka', coords: { lat: 55.7558, lon: 37.6173 } });
-  assert.deepEqual(resolved, { zkey: 'gh6:ucfv0n', gh5Coarse: 'ucfv0', source: 'coords' });
-});
-
-test('resolveZone: пусто → null', () => {
+test('resolveZone: любая недостающая часть → null', () => {
+  assert.equal(resolveZone({ shop: 'lavka', coords: { lat: REAL.lat, lon: REAL.lon } }), null);
+  assert.equal(resolveZone({ shop: 'lavka', depotId: REAL.depotId }), null);
+  assert.equal(resolveZone({ shop: 'lavka', depotId: REAL.depotId, coords: { lat: 200, lon: 0 } }), null);
   assert.equal(resolveZone({ shop: 'lavka' }), null);
   assert.equal(resolveZone({}), null);
   assert.equal(resolveZone(), null);
 });
 
+test('resolveZone: ключ одной формы независимо от типа depotId', () => {
+  const a = resolveZone({ shop: 'lavka', depotId: '108603', coords: { lat: REAL.lat, lon: REAL.lon } });
+  const b = resolveZone({ shop: 'lavka', depotId: 108603, coords: { lat: REAL.lat, lon: REAL.lon } });
+  assert.equal(a.zkey, b.zkey); // иначе пары «моя/чистая» молча не склеятся
+});
+
 test('приватность: в результате нет точных координат', () => {
-  const resolved = resolveZone({ shop: 'lavka', coords: { lat: 55.7558, lon: 37.6173 } });
+  const resolved = resolveZone({
+    shop: 'lavka',
+    depotId: REAL.depotId,
+    coords: { lat: REAL.lat, lon: REAL.lon },
+  });
   const serialized = JSON.stringify(resolved);
-  assert.ok(!serialized.includes('55.7558'), `утечка lat: ${serialized}`);
-  assert.ok(!serialized.includes('37.6173'), `утечка lon: ${serialized}`);
+  assert.ok(!serialized.includes('55.11111'), `утечка lat: ${serialized}`);
+  assert.ok(!serialized.includes('37.22222'), `утечка lon: ${serialized}`);
+  assert.ok(!serialized.includes('55.1111'), `утечка lat: ${serialized}`);
 });
 
 test('raw → normalize: 4 знака, нет утечки сырых координат, вход не мутирован', () => {
-  const raw = { lat: 55.75583123, lon: 37.61734987 };
+  const raw = { lat: 55.11111321, lon: 37.22222876 };
   const coords = normalizeCoords(raw);
-  assert.deepEqual(coords, { lat: 55.7558, lon: 37.6173 });
-  assert.deepEqual(raw, { lat: 55.75583123, lon: 37.61734987 }); // вход не изменён
+  assert.deepEqual(coords, { lat: 55.1111, lon: 37.2222 });
+  assert.deepEqual(raw, { lat: 55.11111321, lon: 37.22222876 }); // вход не изменён
 
-  const resolved = resolveZone({ shop: 'lavka', coords });
-  assert.equal(resolved.zkey, 'gh6:ucfv0n');
-  assert.equal(resolved.gh5Coarse, 'ucfv0');
+  const resolved = resolveZone({ shop: 'lavka', depotId: REAL.depotId, coords });
+  assert.equal(resolved.zkey, `lavka:${REAL.depotId}@${REAL.gh6}`);
+  assert.equal(resolved.gh5Coarse, REAL.gh5);
+
   const serialized = JSON.stringify(resolved);
-  assert.ok(!serialized.includes('55.75583'), `утечка lat: ${serialized}`);
-  assert.ok(!serialized.includes('37.61734'), `утечка lon: ${serialized}`);
+  assert.ok(!serialized.includes('55.11111321'), `утечка lat: ${serialized}`);
+  assert.ok(!serialized.includes('37.22222876'), `утечка lon: ${serialized}`);
 });

@@ -72,7 +72,7 @@ test('revoke: удаляет наблюдения, оставляет тольк
   await store.set(KEYS.queue, [{ type: 'envelope' }, { type: 'envelope' }, { type: 'revoke' }]);
   await store.set(KEYS.lastProduct, { shop: 'lavka', product: { sku: 'x' } });
   await store.set(KEYS.address, { lat: 55.7558, lon: 37.6173 });
-  await store.set(KEYS.zone, { zkey: 'gh6:ucfv0n' });
+  await store.set(KEYS.zone, { zkey: 'lavka:108603@ucf3x0' });
   await store.set(KEYS.salt, 'произвольная соль');
   await store.set(KEYS.installKey, 'ключ устройства');
   await area.set({ 'other:key': 'чужие данные' });

@@ -1,4 +1,17 @@
-// Ключ зоны (zkey): "<shop>:<id зоны площадки>" либо "gh6:<geohash6>".
+// Ключ зоны (zkey): "<shop>:<depot_id>@<geohash6>".
+//
+// Решение от 29.11.2026: ключ строится из того, что площадка сама сообщает о зоне,
+// и обе части обязательны.
+//   depot_id — собственный идентификатор даркстора у площадки (у Лавки `depotId`,
+//              например 108603). Это её же понятие «тот же склад», поэтому им
+//              опровергается отмазка «разные дарксторы».
+//   geohash6 — грубая ячейка адреса доставки (~1,2 км): страховка, что совпал
+//              не только склад, но и адрес.
+// Нет любой из частей — ключа нет, сравнение не делается: одна и та же форма
+// ключа всегда, иначе пары «моя/чистая» молча не склеились бы.
+//
+// Координаты устройства (navigator.geolocation) не используются: они говорят,
+// где лежит телефон, а не куда оформлен заказ. Источник координат — сама страница.
 //
 // Чистые функции без обращений к браузеру на верхнем уровне — модуль можно
 // импортировать в node --test. Наружу уходит только zkey и (для дашборда)
@@ -7,11 +20,11 @@
 // Стандартный base32-алфавит geohash.
 const ALPHABET = '0123456789bcdefghjkmnpqrstuvwxyz';
 
-// Разрешённые формы полей zkey. shop — короткий слуг; hint — id зоны площадки,
-// двоеточие запрещено (им разделяются shop и id). Всё остальное отбрасываем,
-// чтобы произвольная строка со страницы чужого сайта не ушла наружу в zkey.
+// Разрешённые формы полей zkey. shop — короткий слаг; depot_id приходит со
+// страницы чужого сайта, поэтому его форма проверяется: `@` и `:` запрещены,
+// иначе значение сломало бы формат ключа.
 const SHOP_RE = /^[a-z0-9_-]{1,32}$/i;
-const HINT_RE = /^[A-Za-z0-9._-]{1,64}$/;
+const DEPOT_RE = /^[A-Za-z0-9._-]{1,64}$/;
 
 export const GH_PRECISION = Object.freeze({ zone: 6, coarse: 5 });
 
@@ -88,27 +101,16 @@ export function normalizeCoords({ lat, lon } = {}) {
   };
 }
 
-// Приоритетный путь: собственный идентификатор зоны площадки. Нормализуем вход
-// (число 213 → '213'), затем проверяем форму. Не подошло — null, и resolveZone
-// уходит на fallback по координатам.
-export function zoneKeyFromHint(shop, hint) {
-  if (typeof shop !== 'string') return null;
-  const s = shop.trim();
-  if (!SHOP_RE.test(s)) return null;
-
-  let h;
-  if (typeof hint === 'string') h = hint;
-  else if (typeof hint === 'number' && Number.isFinite(hint)) h = String(hint);
+// depot_id приходит из JSON страницы: числом (108603) или строкой ('108603').
+// Нормализуем число в строку, затем проверяем форму. Не подошло — null, и зоны нет.
+export function normalizeDepotId(depotId) {
+  let d;
+  if (typeof depotId === 'string') d = depotId;
+  else if (typeof depotId === 'number' && Number.isFinite(depotId)) d = String(depotId);
   else return null;
 
-  h = h.trim();
-  if (!HINT_RE.test(h)) return null;
-  return `${s}:${h}`;
-}
-
-// Fallback: ключ из координат.
-export function zoneKeyFromCoords(lat, lon) {
-  return `gh6:${geohash(lat, lon, GH_PRECISION.zone)}`;
+  d = d.trim();
+  return DEPOT_RE.test(d) ? d : null;
 }
 
 // Грубый ключ (geohash5) для публичного дашборда; null, если координат нет или
@@ -118,23 +120,32 @@ export function coarseFromCoords(lat, lon) {
   return geohash(lat, lon, GH_PRECISION.coarse);
 }
 
-// Собирает zkey по приоритету hint → coords → null. В результате только строки
-// zkey/gh5Coarse и метка source — ни одного числа с координатами.
-export function resolveZone({ shop, hint, coords } = {}) {
-  // Координаты вне диапазона — как если бы их вовсе не передали: валидный hint
-  // сохраняет приоритет, а без hint результат будет null.
-  const hasCoords = !!coords && inRange(coords.lat, coords.lon);
-  const gh5Coarse = hasCoords ? coarseFromCoords(coords.lat, coords.lon) : null;
+// Собирает zkey. Строго: нужны и depot_id, и координаты. Любой пропуск → null.
+export function zoneKeyFromDepot(shop, depotId, lat, lon) {
+  if (typeof shop !== 'string') return null;
+  const s = shop.trim();
+  if (!SHOP_RE.test(s)) return null;
 
-  const fromHint = zoneKeyFromHint(shop, hint);
-  if (fromHint) return { zkey: fromHint, gh5Coarse, source: 'hint' };
+  const d = normalizeDepotId(depotId);
+  if (!d) return null;
 
-  if (hasCoords) {
-    return {
-      zkey: zoneKeyFromCoords(coords.lat, coords.lon),
-      gh5Coarse,
-      source: 'coords',
-    };
-  }
-  return null;
+  if (!inRange(lat, lon)) return null;
+
+  return `${s}:${d}@${geohash(lat, lon, GH_PRECISION.zone)}`;
+}
+
+// Собирает зону целиком. В результате только строки zkey/gh5Coarse и метка
+// source — ни одного числа с координатами.
+export function resolveZone({ shop, depotId, coords } = {}) {
+  const lat = coords ? coords.lat : undefined;
+  const lon = coords ? coords.lon : undefined;
+
+  const zkey = zoneKeyFromDepot(shop, depotId, lat, lon);
+  if (!zkey) return null;
+
+  return {
+    zkey,
+    gh5Coarse: coarseFromCoords(lat, lon),
+    source: 'depot',
+  };
 }
