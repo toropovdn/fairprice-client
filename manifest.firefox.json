@@ -3,7 +3,7 @@
   "name": "fairprice",
   "version": "0.0.1",
   "description": "Показывает, насколько цена на товар завышена лично для вас: сравнивает цену вашей сессии с каталожной ценой в том же адресе.",
-  "permissions": ["storage", "alarms", "geolocation"],
+  "permissions": ["storage", "alarms"],
   "host_permissions": ["https://lavka.yandex.ru/*"],
   "background": {
     "scripts": ["src/background.js"],
