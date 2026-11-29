@@ -25,9 +25,30 @@ const ALPHABET = '0123456789bcdefghjkmnpqrstuvwxyz';
 // иначе значение сломало бы формат ключа.
 // Без флага /i: слаг площадки всегда в нижнем регистре (id адаптера), а
 // ZKEY_RE в background.js регистр различает. Иначе ключ с 'LAVKA' собирался бы
-// здесь и молча отвергался при приёме.
+// здесь и молча отвергался при приёме. С 30.11.2026 ZKEY_RE живёт в этом же файле
+// (экспортируется), а background.js и envelope.js берут его отсюда.
 const SHOP_RE = /^[a-z0-9_-]{1,32}$/;
 const DEPOT_RE = /^[A-Za-z0-9._-]{1,64}$/;
+
+// Форма готового ключа зоны и ячейки geohash. Живёт здесь, рядом с теми, кто эти
+// ключи собирает: с 30.11.2026 её берут и приёмник пачек (background.js), и сборка
+// конверта (envelope.js). Вторая копия этой регулярки означала бы, что ключ,
+// собранный по одной форме, молча отвергается другой, — так уже случалось
+// с регистром слага площадки.
+export const ZKEY_RE = /^[a-z0-9_-]{1,32}:[A-Za-z0-9._-]{1,64}@[0-9b-hj-kmnp-z]{6}$/;
+const GH_RE = Object.freeze({
+  5: /^[0-9b-hj-kmnp-z]{5}$/,
+  6: /^[0-9b-hj-kmnp-z]{6}$/,
+});
+
+export function isZkey(value) {
+  return typeof value === 'string' && ZKEY_RE.test(value);
+}
+
+export function isGeohash(value, precision) {
+  const re = GH_RE[precision];
+  return typeof re !== 'undefined' && typeof value === 'string' && re.test(value);
+}
 
 export const GH_PRECISION = Object.freeze({ zone: 6, coarse: 5 });
 

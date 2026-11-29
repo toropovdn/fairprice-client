@@ -15,6 +15,7 @@ import { createStore, browserArea, KEYS } from './lib/storage.js';
 import { isCollecting } from './lib/consent.js';
 import { isoLocal, hourFromTs, observationKey } from './lib/time.js';
 import { UNITS } from './lib/product.js';
+import { isZkey, isGeohash } from './lib/zone.js';
 
 export const MESSAGE_PRODUCTS = 'fp:products';
 export const MESSAGE_STATE = 'fp:state';
@@ -29,8 +30,6 @@ const MAX_BATCH = 500;
 
 const SKU_RE = /^[A-Za-z0-9_-]{6,64}$/;
 const FLAG_RE = /^[a-z0-9:_-]{1,64}$/i;
-const ZKEY_RE = /^[a-z0-9_-]{1,32}:[A-Za-z0-9._-]{1,64}@[0-9b-hj-kmnp-z]{6}$/;
-const GH5_RE = /^[0-9b-hj-kmnp-z]{5}$/;
 // Единица меры — только из закрытого списка (реш. 1b от 30.11.2026), того же,
 // что применяет product.js на клиенте. Приёмник не доверяет странице: набор
 // должен совпадать с обеих сторон, иначе запись отвергается.
@@ -57,8 +56,8 @@ function isProduct(value) {
 
 function isZone(value) {
   if (!value || typeof value !== 'object') return false;
-  if (typeof value.zkey !== 'string' || !ZKEY_RE.test(value.zkey)) return false;
-  if (value.gh5Coarse !== null && (typeof value.gh5Coarse !== 'string' || !GH5_RE.test(value.gh5Coarse))) {
+  if (!isZkey(value.zkey)) return false;
+  if (value.gh5Coarse !== null && !isGeohash(value.gh5Coarse, 5)) {
     return false;
   }
   return true;
