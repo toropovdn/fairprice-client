@@ -1,0 +1,259 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { createStore, KEYS } from '../src/lib/storage.js';
+import { grant, deny } from '../src/lib/consent.js';
+import { createHandler, MESSAGE_PRODUCTS, MESSAGE_STATE } from '../src/background.js';
+import { isoLocal, hourFromTs } from '../src/lib/time.js';
+
+const ZONE = { zkey: 'lavka:108603@ucf3x0', gh5Coarse: 'ucf3x', source: 'depot' };
+const NOW = new Date(2026, 10, 29, 21, 0, 3);
+
+function fakeArea(initial = {}) {
+  const bag = { ...initial };
+  return {
+    async get(key) {
+      if (key === null || key === undefined) return { ...bag };
+      return Object.prototype.hasOwnProperty.call(bag, key) ? { [key]: bag[key] } : {};
+    },
+    async set(items) {
+      Object.assign(bag, items);
+    },
+    async remove(keys) {
+      const list = Array.isArray(keys) ? keys : [keys];
+      for (const k of list) delete bag[k];
+    },
+    snapshot() {
+      return { ...bag };
+    },
+    bag,
+  };
+}
+
+function product(sku, price = 13000, base = 14500) {
+  return {
+    shop: 'lavka',
+    sku,
+    priceMinor: price,
+    baseMinor: base,
+    unit: 'шт.',
+    amountValue: 10,
+    flags: ['discount:targeted_promo'],
+  };
+}
+
+const SKU_A = '55ed76e6da8941c0bab1218787e45877000200010001';
+const SKU_B = 'bfdbbe7d680a495a9dace14824938073000200020001';
+
+async function grantedStore(initial = {}) {
+  const area = fakeArea(initial);
+  const store = createStore(area);
+  await grant(store, '2026-11-29T21:00:00+03:00');
+  return { area, store, handle: createHandler({ store, now: () => NOW }) };
+}
+
+test('батч без согласия не пишется вообще', async () => {
+  const area = fakeArea();
+  const store = createStore(area);
+  const handle = createHandler({ store, now: () => NOW });
+
+  const reply = await handle({ type: MESSAGE_PRODUCTS, shop: 'lavka', zone: ZONE, products: [product(SKU_A)] });
+  assert.deepEqual(reply, { ok: false, error: 'no_consent' });
+  assert.equal(area.snapshot()['fp:observations'], undefined);
+  assert.equal(area.snapshot()['fp:last_read'], undefined);
+});
+
+test('батч с согласием записывается, час берётся из ts', async () => {
+  const { area, handle } = await grantedStore();
+  const reply = await handle({
+    type: MESSAGE_PRODUCTS,
+    shop: 'lavka',
+    zone: ZONE,
+    products: [product(SKU_A), product(SKU_B, 11600, 12900)],
+  });
+  assert.deepEqual(reply, { ok: true, saved: 2 });
+
+  const hour = hourFromTs(isoLocal(NOW));
+  const bag = area.snapshot()['fp:observations'];
+  assert.equal(Object.keys(bag).length, 2);
+  assert.ok(Object.keys(bag).every((k) => k.endsWith(`|${hour}`)));
+
+  const lastRead = area.snapshot()['fp:last_read'];
+  assert.equal(lastRead.count, 2);
+  assert.equal(lastRead.zkey, ZONE.zkey);
+  assert.equal(lastRead.gh5Coarse, 'ucf3x');
+  assert.equal(lastRead.hour, hour);
+});
+
+test('дедупликация: повторный заход в тот же час не удваивает записи', async () => {
+  const { area, handle } = await grantedStore();
+  const message = { type: MESSAGE_PRODUCTS, shop: 'lavka', zone: ZONE, products: [product(SKU_A)] };
+
+  await handle(message);
+  await handle(message);
+  await handle(message);
+
+  assert.equal(Object.keys(area.snapshot()['fp:observations']).length, 1);
+});
+
+test('дедупликация: цена перезаписывается последней увиденной', async () => {
+  const { area, handle } = await grantedStore();
+  await handle({ type: MESSAGE_PRODUCTS, shop: 'lavka', zone: ZONE, products: [product(SKU_A, 13000)] });
+  await handle({ type: MESSAGE_PRODUCTS, shop: 'lavka', zone: ZONE, products: [product(SKU_A, 15000)] });
+
+  const bag = area.snapshot()['fp:observations'];
+  const keys = Object.keys(bag);
+  assert.equal(keys.length, 1);
+  assert.equal(bag[keys[0]].priceMinor, 15000);
+});
+
+test('дедупликация: другой час — другая запись', async () => {
+  const area = fakeArea();
+  const store = createStore(area);
+  await grant(store, '2026-11-29T20:00:00+03:00');
+
+  const at21 = createHandler({ store, now: () => new Date(2026, 10, 29, 21, 0, 3) });
+  const at22 = createHandler({ store, now: () => new Date(2026, 10, 29, 22, 0, 3) });
+  const message = { type: MESSAGE_PRODUCTS, shop: 'lavka', zone: ZONE, products: [product(SKU_A)] };
+
+  await at21(message);
+  await at22(message);
+  assert.equal(Object.keys(area.snapshot()['fp:observations']).length, 2);
+});
+
+test('дедупликация: разные зоны не схлопываются между собой', async () => {
+  const { area, handle } = await grantedStore();
+  await handle({ type: MESSAGE_PRODUCTS, shop: 'lavka', zone: ZONE, products: [product(SKU_A)] });
+  await handle({
+    type: MESSAGE_PRODUCTS,
+    shop: 'lavka',
+    zone: { ...ZONE, zkey: 'lavka:2024052301@ucf3x0' },
+    products: [product(SKU_A)],
+  });
+  assert.equal(Object.keys(area.snapshot()['fp:observations']).length, 2);
+});
+
+test('валидация: чужая площадка, битая зона, битый товар', async () => {
+  const { handle } = await grantedStore();
+  const base = { type: MESSAGE_PRODUCTS, shop: 'lavka', zone: ZONE, products: [product(SKU_A)] };
+
+  assert.deepEqual(await handle({ ...base, shop: 'ozon' }), { ok: false, error: 'unknown_shop' });
+  assert.deepEqual(await handle({ ...base, zone: null }), { ok: false, error: 'bad_zone' });
+  assert.deepEqual(await handle({ ...base, zone: { zkey: 'мусор', gh5Coarse: null } }), {
+    ok: false,
+    error: 'bad_zone',
+  });
+  assert.deepEqual(await handle({ ...base, zone: { zkey: ZONE.zkey, gh5Coarse: 'UC' } }), {
+    ok: false,
+    error: 'bad_zone',
+  });
+  assert.deepEqual(await handle({ ...base, products: [] }), { ok: false, error: 'bad_payload' });
+  assert.deepEqual(await handle({ ...base, products: null }), { ok: false, error: 'bad_payload' });
+  assert.deepEqual(await handle({ ...base, products: [{ ...product(SKU_A), sku: 'x' }] }), {
+    ok: false,
+    error: 'bad_product',
+  });
+  assert.deepEqual(await handle({ ...base, products: [{ ...product(SKU_A), priceMinor: 0 }] }), {
+    ok: false,
+    error: 'bad_product',
+  });
+});
+
+test('валидация: потолок на размер пачки', async () => {
+  const { handle } = await grantedStore();
+  const many = Array.from({ length: 501 }, (_, i) => product(`sku${String(i).padStart(6, '0')}`));
+  assert.deepEqual(
+    await handle({ type: MESSAGE_PRODUCTS, shop: 'lavka', zone: ZONE, products: many }),
+    { ok: false, error: 'too_many_products' },
+  );
+});
+
+test('валидация: неизвестное сообщение и мусор', async () => {
+  const { handle } = await grantedStore();
+  assert.deepEqual(await handle({ type: 'fp:нет-такого' }), { ok: false, error: 'unknown_message' });
+  assert.deepEqual(await handle(null), { ok: false, error: 'bad_message' });
+  assert.deepEqual(await handle('строка'), { ok: false, error: 'bad_message' });
+});
+
+test('гонка: отзыв между проверкой согласия и записью — записи снимаются', async () => {
+  const area = fakeArea();
+  const store = createStore(area);
+  await grant(store, '2026-11-29T21:00:00+03:00');
+
+  // Ровно в момент записи наблюдений приходит отзыв (как в жизни — он вызовет clearAll).
+  const nativeSet = area.set.bind(area);
+  let triggered = false;
+  area.set = async (items) => {
+    if (!triggered && Object.prototype.hasOwnProperty.call(items, 'fp:observations')) {
+      triggered = true;
+      await nativeSet(items); // наша запись успевает лечь
+      await deny(store, '2026-11-29T21:00:05+03:00'); // а следом — отказ
+      return;
+    }
+    await nativeSet(items);
+  };
+  const handle = createHandler({ store, now: () => NOW });
+
+  const reply = await handle({ type: MESSAGE_PRODUCTS, shop: 'lavka', zone: ZONE, products: [product(SKU_A)] });
+  assert.equal(reply.ok, false);
+  assert.equal(reply.error, 'no_consent');
+  assert.equal(area.snapshot()['fp:observations'], undefined);
+  assert.equal(area.snapshot()['fp:last_read'], undefined);
+});
+
+test('состояние для попапа: без согласия список пуст', async () => {
+  const area = fakeArea();
+  const store = createStore(area);
+  const handle = createHandler({ store, now: () => NOW });
+  assert.deepEqual(await handle({ type: MESSAGE_STATE }), {
+    ok: true,
+    consent: false,
+    lastRead: null,
+    list: [],
+  });
+});
+
+test('состояние для попапа: с согласием отдаёт то, что прочитано', async () => {
+  const { handle } = await grantedStore();
+  await handle({
+    type: MESSAGE_PRODUCTS,
+    shop: 'lavka',
+    zone: ZONE,
+    products: [product(SKU_A), product(SKU_B, 11600, 12900)],
+  });
+
+  const state = await handle({ type: MESSAGE_STATE });
+  assert.equal(state.ok, true);
+  assert.equal(state.consent, true);
+  assert.equal(state.list.length, 2);
+  assert.deepEqual(state.list.map((o) => o.sku).sort(), [SKU_A, SKU_B].sort());
+  // наружу из попапа уходит только ключ зоны, без координат
+  assert.equal(state.lastRead.zkey, ZONE.zkey);
+  assert.ok(!JSON.stringify(state).includes('55.111'));
+});
+
+test('состояние для попапа: после отзыва данных нет', async () => {
+  const { store, handle } = await grantedStore();
+  await handle({ type: MESSAGE_PRODUCTS, shop: 'lavka', zone: ZONE, products: [product(SKU_A)] });
+  await deny(store, '2026-11-29T21:10:00+03:00');
+
+  const state = await handle({ type: MESSAGE_STATE });
+  assert.equal(state.consent, false);
+  assert.deepEqual(state.list, []);
+});
+
+test('отказ убирает и observations, и lastRead', async () => {
+  const { area, store, handle } = await grantedStore();
+  await handle({ type: MESSAGE_PRODUCTS, shop: 'lavka', zone: ZONE, products: [product(SKU_A)] });
+  assert.ok(area.snapshot()['fp:observations']);
+
+  await deny(store, '2026-11-29T21:10:00+03:00');
+  assert.equal(area.snapshot()['fp:observations'], undefined);
+  assert.equal(area.snapshot()['fp:last_read'], undefined);
+});
+
+test('KEYS покрывают всё, что пишет background', () => {
+  const keys = Object.values(KEYS);
+  assert.ok(keys.includes('observations'));
+  assert.ok(keys.includes('last_read'));
+});

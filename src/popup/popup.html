@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <title>fairprice</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header>
+    <h1>fairprice</h1>
+    <p class="hint">
+      Отладочный вывод: видно, что расширение реально читает со страницы.
+      Сравнение с другими покупателями появится на шаге 4 — здесь его пока нет.
+    </p>
+  </header>
+
+  <section>
+    <dl>
+      <dt>Согласие</dt><dd id="consent">…</dd>
+      <dt>Зона</dt><dd id="zone">…</dd>
+      <dt>Грубая ячейка</dt><dd id="coarse">…</dd>
+      <dt>Час</dt><dd id="hour">…</dd>
+      <dt>Прочитано</dt><dd id="at">…</dd>
+      <dt>Товаров</dt><dd id="count">…</dd>
+    </dl>
+  </section>
+
+  <section>
+    <table>
+      <thead>
+        <tr>
+          <th>SKU</th>
+          <th>Моя</th>
+          <th>База</th>
+          <th>Мера</th>
+          <th>Метки</th>
+        </tr>
+      </thead>
+      <tbody id="rows"></tbody>
+    </table>
+    <p id="empty" class="hint" hidden>
+      Данных нет. Откройте страницу каталога на lavka.yandex.ru и дайте согласие
+      на странице настроек расширения.
+    </p>
+  </section>
+
+  <script src="popup.js" type="module"></script>
+</body>
+</html>

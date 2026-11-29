@@ -24,6 +24,7 @@ test('общие поля совпадают между манифестами',
     'description',
     'permissions',
     'host_permissions',
+    'content_scripts',
     'options_ui',
     'action',
     'web_accessible_resources',
@@ -46,13 +47,33 @@ test('Firefox-манифест: нет ключа minimum_chrome_version', () =>
   assert.ok(!('minimum_chrome_version' in firefox));
 });
 
-test('обоих: gecko.id задан, strict_min_version >= 127', () => {
+test('обоих: gecko.id задан, strict_min_version >= 128', () => {
   for (const [label, m] of [['Chrome', chrome], ['Firefox', firefox]]) {
     const gecko = m.browser_specific_settings?.gecko;
     assert.ok(gecko?.id, `${label}: нет gecko.id`);
     const min = parseFloat(gecko.strict_min_version);
-    assert.ok(Number.isFinite(min) && min >= 127, `${label}: strict_min_version < 127`);
+    // 128 — минимум для content_scripts.world: "MAIN"; ниже он не поддерживается
+    assert.ok(Number.isFinite(min) && min >= 128, `${label}: strict_min_version < 128`);
   }
+});
+
+test('перехватчик объявлен в главном мире и стартует раньше страницы', () => {
+  for (const [label, m] of [['Chrome', chrome], ['Firefox', firefox]]) {
+    const scripts = m.content_scripts ?? [];
+    const bridge = scripts.find((s) => (s.js ?? []).includes('src/content/bridge.js'));
+    assert.ok(bridge, `${label}: bridge.js не объявлен в content_scripts`);
+    // Без главного мира fetch страницы не обернуть, без document_start — не успеть.
+    assert.equal(bridge.world, 'MAIN', `${label}: bridge.js не в главном мире`);
+    assert.equal(bridge.run_at, 'document_start', `${label}: bridge.js стартует не первым`);
+    assert.ok(
+      !('world' in (scripts.find((s) => (s.js ?? []).includes('src/content/loader.js')) ?? {})),
+      `${label}: loader.js должен остаться в изолированном мире`,
+    );
+  }
+});
+
+test('попап объявлен и его файлы на месте', () => {
+  assert.equal(chrome.action.default_popup, 'src/popup/popup.html');
 });
 
 test('пермишены строго по спеке §7: без геолокации и без <all_urls>', () => {

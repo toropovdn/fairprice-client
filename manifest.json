@@ -13,6 +13,12 @@
   "content_scripts": [
     {
       "matches": ["https://lavka.yandex.ru/*"],
+      "js": ["src/content/bridge.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": ["https://lavka.yandex.ru/*"],
       "js": ["src/content/loader.js"],
       "run_at": "document_idle"
     }
@@ -24,7 +30,8 @@
     }
   ],
   "action": {
-    "default_title": "fairprice"
+    "default_title": "fairprice",
+    "default_popup": "src/popup/popup.html"
   },
   "options_ui": {
     "page": "options.html",
@@ -33,7 +40,7 @@
   "browser_specific_settings": {
     "gecko": {
       "id": "fairprice@example.invalid",
-      "strict_min_version": "127.0"
+      "strict_min_version": "128.0"
     }
   }
 }

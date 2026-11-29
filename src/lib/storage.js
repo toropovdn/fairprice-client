@@ -15,7 +15,8 @@ export const KEYS = Object.freeze({
   installKey: 'install_key',
   installH: 'install_h',
   queue: 'queue',
-  lastProduct: 'last_product',
+  observations: 'observations',
+  lastRead: 'last_read',
 });
 
 export function createStore(area) {

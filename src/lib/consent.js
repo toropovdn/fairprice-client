@@ -37,8 +37,8 @@ export async function grant(store, at) {
   return entry;
 }
 
-// Отказ: ставим denied и стираем локальные наблюдения (envelope-задачи и
-// last_product), саму запись согласия оставляем. Задачу для сервера не ставим:
+// Отказ: ставим denied и стираем локальные наблюдения (envelope-задачи и карту
+// observations), саму запись согласия оставляем. Задачу для сервера не ставим:
 // без согласия данные и так не уходили (см. гейт в background.js).
 export async function deny(store, at) {
   const entry = record('denied', at);
@@ -47,7 +47,8 @@ export async function deny(store, at) {
   if (Array.isArray(queue)) {
     await keepQueue(store, queue.filter((task) => !(task && task.type === 'envelope')));
   }
-  await store.remove(KEYS.lastProduct);
+  await store.remove(KEYS.observations);
+  await store.remove(KEYS.lastRead);
   return entry;
 }
 
@@ -63,18 +64,22 @@ export async function revoke(store, at) {
   // задачи первого отзыва — иначе серверу после повторного отзыва будет нечего
   // удалять.
   const queue = await store.get(KEYS.queue, []);
-  const lastProduct = await store.get(KEYS.lastProduct, null);
+  const observed = await store.get(KEYS.observations, null);
   const pending = Array.isArray(queue)
     ? queue.find((task) => task && task.type === 'revoke') ?? null
     : null;
   const storedH = await store.get(KEYS.installH, null);
   const installH = pending?.install_h ?? storedH ?? null;
 
-  // Считаем локальные наблюдения, пока хранилище ещё цело.
+  // Считаем локальные наблюдения, пока хранилище ещё цело. Шаг 3 пишет
+  // дедуплицированные наблюдения в KEYS.observations (одна запись на товар в час),
+  // поэтому именно размер этой карты и есть число наблюдений.
   const envelopes = Array.isArray(queue)
     ? queue.filter((task) => task && task.type === 'envelope').length
     : 0;
-  const observations = envelopes + (lastProduct ? 1 : 0);
+  const observedCount =
+    observed && typeof observed === 'object' ? Object.keys(observed).length : 0;
+  const observations = envelopes + observedCount;
 
   // Удаляем всё своё, затем оставляем ровно две записи: отозванное согласие и
   // единственную задачу revoke. install_h уходит на сервер, чтобы он удалил строки

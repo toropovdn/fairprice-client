@@ -11,7 +11,6 @@ import {
   revoke,
   pendingRevoke,
 } from '../src/lib/consent.js';
-import { createHandler } from '../src/background.js';
 
 const AT = '2026-01-01T00:00:00.000Z';
 
@@ -70,7 +69,9 @@ test('revoke: удаляет наблюдения, оставляет тольк
   const store = createStore(area);
   await grant(store, AT);
   await store.set(KEYS.queue, [{ type: 'envelope' }, { type: 'envelope' }, { type: 'revoke' }]);
-  await store.set(KEYS.lastProduct, { shop: 'lavka', product: { sku: 'x' } });
+  await store.set(KEYS.observations, {
+    'lavka|sku-x|lavka:108603@ucf3x0|2026-01-01T00': { sku: 'sku-x', priceMinor: 13000 },
+  });
   await store.set(KEYS.address, { lat: 55.7558, lon: 37.6173 });
   await store.set(KEYS.zone, { zkey: 'lavka:108603@ucf3x0' });
   await store.set(KEYS.salt, 'произвольная соль');
@@ -78,8 +79,8 @@ test('revoke: удаляет наблюдения, оставляет тольк
   await area.set({ 'other:key': 'чужие данные' });
 
   const result = await revoke(store, AT);
-  assert.equal(result.observations, 3); // два envelope + last_product
-  assert.equal(result.removedKeys, 7); // consent, queue, last_product, address, zone, salt, install_key
+  assert.equal(result.observations, 3); // два envelope + одна запись в observations
+  assert.equal(result.removedKeys, 7); // consent, queue, observations, address, zone, salt, install_key
   assert.equal(result.installH, null); // соли не было → серверных строк нет
 
   const bag = area.snapshot();
@@ -154,7 +155,7 @@ test('revoke: повторный отзыв поверх накопленных 
   await revoke(store, AT); // первый отзыв на пустом хранилище
   await grant(store, AT); // согласие снова дано (revoke-задачу grant не трогает)
   await store.set(KEYS.queue, [{ type: 'envelope' }]); // перезаписываем очередь наблюдением
-  await store.set(KEYS.lastProduct, { shop: 'lavka', product: { sku: 'y' } });
+  await store.set(KEYS.observations, { 'lavka|sku-y|lavka:108603@ucf3x0|2026-01-01T00': { sku: 'sku-y' } });
 
   const result = await revoke(store, AT);
   assert.equal(result.observations, 2);
@@ -192,19 +193,21 @@ test('grant: очередь не трогает (envelope и revoke остают
   ]);
 });
 
-test('deny: удаляет envelope и lastProduct, оставляет запись согласия', async () => {
+test('deny: удаляет envelope, наблюдения и lastRead, оставляет запись согласия', async () => {
   const area = fakeArea();
   const store = createStore(area);
   await grant(store, AT);
   await store.set(KEYS.queue, [{ type: 'envelope', id: 1 }, { type: 'revoke' }]);
-  await store.set(KEYS.lastProduct, { shop: 'lavka', product: { sku: 'z' } });
+  await store.set(KEYS.observations, { 'lavka|sku-z|lavka:108603@ucf3x0|2026-01-01T00': { sku: 'sku-z' } });
+  await store.set(KEYS.lastRead, { zkey: 'lavka:108603@ucf3x0' });
 
   const entry = await deny(store, AT);
   assert.deepEqual(entry, { v: 1, state: 'denied', at: AT });
 
   const bag = area.snapshot();
   assert.deepEqual(bag['fp:consent'], { v: 1, state: 'denied', at: AT });
-  assert.equal('fp:last_product' in bag, false);
+  assert.equal('fp:observations' in bag, false);
+  assert.equal('fp:last_read' in bag, false);
   assert.deepEqual(bag['fp:queue'], [{ type: 'revoke' }]); // наблюдения стёрты, revoke не наш
   assert.equal(await readStatus(store), 'denied');
 });
@@ -212,84 +215,4 @@ test('deny: удаляет envelope и lastProduct, оставляет запи�
 test('pendingRevoke: пусто → null', async () => {
   const store = makeStore();
   assert.equal(await pendingRevoke(store), null);
-});
-
-const VALID = {
-  type: 'fp:product',
-  shop: 'lavka',
-  product: { sku: 'sku-1', priceMinor: 19900, unit: 'шт', promoFlags: [] },
-};
-
-test('background: без согласия нет записи и ответ no_consent', async () => {
-  const area = fakeArea();
-  const store = createStore(area);
-  const handle = createHandler({ store });
-
-  const res = await handle(VALID);
-  assert.deepEqual(res, { ok: false, error: 'no_consent' });
-  assert.equal('fp:last_product' in area.snapshot(), false);
-});
-
-test('background: после отзыва нет записи и ответ no_consent', async () => {
-  const area = fakeArea();
-  const store = createStore(area);
-  await grant(store, AT);
-  await revoke(store, AT);
-  const handle = createHandler({ store });
-
-  const res = await handle(VALID);
-  assert.deepEqual(res, { ok: false, error: 'no_consent' });
-  assert.equal('fp:last_product' in area.snapshot(), false);
-});
-
-test('background: после deny нет записи и ответ no_consent', async () => {
-  const area = fakeArea();
-  const store = createStore(area);
-  await grant(store, AT);
-  await deny(store, AT);
-  const handle = createHandler({ store });
-
-  const res = await handle(VALID);
-  assert.deepEqual(res, { ok: false, error: 'no_consent' });
-  assert.equal('fp:last_product' in area.snapshot(), false);
-});
-
-test('background: после grant пишет last_product и отвечает ok', async () => {
-  const area = fakeArea();
-  const store = createStore(area);
-  await grant(store, AT);
-  const handle = createHandler({ store });
-
-  const res = await handle(VALID);
-  assert.deepEqual(res, { ok: true });
-
-  const saved = area.snapshot()['fp:last_product'];
-  assert.equal(saved.shop, 'lavka');
-  assert.equal(saved.product.sku, 'sku-1');
-});
-
-test('background: гонка — отзыв между проверкой согласия и записью', async () => {
-  const area = fakeArea();
-  const base = createStore(area);
-  await grant(base, AT);
-
-  // Фейковый store: прямо перед записью last_product переводим согласие в
-  // revoked — как будто отзыв пришёл ровно в await между isCollecting и set.
-  let race = true;
-  const store = {
-    get: (...args) => base.get(...args),
-    remove: (...args) => base.remove(...args),
-    async set(key, value) {
-      if (race && key === KEYS.lastProduct) {
-        race = false;
-        await base.set(KEYS.consent, { v: 1, state: 'revoked', at: AT });
-      }
-      return base.set(key, value);
-    },
-  };
-
-  const handle = createHandler({ store });
-  const res = await handle(VALID);
-  assert.deepEqual(res, { ok: false, error: 'no_consent' });
-  assert.equal('fp:last_product' in area.snapshot(), false);
 });
