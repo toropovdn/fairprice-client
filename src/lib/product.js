@@ -19,10 +19,46 @@ const SKU_RE = /^[A-Za-z0-9_-]{6,64}$/;
 // значение приходит со страницы чужого сайта.
 const DISCOUNT_RE = /^[a-z0-9_]{1,32}$/i;
 
+// Мера (единица измерения) берётся ТОЛЬКО из закрытого списка (реш. 1b от 30.11.2026).
+// Почему закрытый: единица уходит в конверт, а приходит со страницы чужого сайта.
+// Произвольная строка оттуда — это и утечка, и мусор в данных; закрытый словарь
+// оставляет в конверте сравнимые значения, а «мера неизвестна» честно остаётся null.
+// Список расширяется сознательно, вместе с тестом: единица, которой здесь нет,
+// в конверт не попадёт.
+export const UNITS = Object.freeze(['шт.', 'уп.', 'упак.', 'пач.', 'порц.', 'кг', 'г', 'л', 'мл', 'м', 'м²']);
+
+// Написания, которые считаем той же единицей (площадка пишет по-разному).
+const UNIT_ALIASES = Object.freeze({
+  шт: 'шт.', штук: 'шт.', штуки: 'шт.', штука: 'шт.',
+  'уп': 'уп.', упак: 'упак.', упаковка: 'упак.', 'упак.': 'упак.',
+  пач: 'пач.', пачка: 'пач.',
+  порц: 'порц.', порция: 'порц.',
+  'кг.': 'кг', килограмм: 'кг', килограммы: 'кг',
+  'г.': 'г', гр: 'г', 'гр.': 'г', грамм: 'г', граммы: 'г',
+  'л.': 'л', литр: 'л', литры: 'л',
+  'мл.': 'мл', миллилитр: 'мл',
+  'м.': 'м', метр: 'м', метры: 'м',
+  м2: 'м²', 'кв.м': 'м²', 'кв. м': 'м²',
+});
+
+const UNITS_SET = new Set(UNITS);
+
+// «шт.» и «ШТ.» — одно и то же; «ШТ» тоже приводим к «шт.».
+function canonicalUnit(raw) {
+  if (typeof raw !== 'string') return null;
+  const word = raw.trim().toLowerCase();
+  if (!word) return null;
+  if (UNITS_SET.has(word)) return word;
+  const alias = UNIT_ALIASES[word];
+  return alias && UNITS_SET.has(alias) ? alias : null;
+}
+
 // «10 шт.» → { amountValue: 10, unit: 'шт.' }; «1 л» → { amountValue: 1, unit: 'л' }.
-// Единицы НЕ пересчитываем (реш. 1b): «1 л» остаётся литром, а не 1000 мл —
-// приведение к базовым единицам это отдельная задача «честной меры», вне POC.
-const AMOUNT_RE = /^(\d+(?:[.,]\d+)?)\s*([^\d\s]{1,8})$/;
+// Единицы НЕ пересчитываем (реш. 1b от 29.11.2026): «1 л» остаётся литром, а не
+// 1000 мл — приведение к базовым единицам это отдельная задача «честной меры», вне POC.
+// В меру пускаем и цифры («м2»), потому что строгость задаёт не этот шаблон, а
+// закрытый список единиц выше: всё, чего в нём нет, отбрасывается.
+const AMOUNT_RE = /^(\d+(?:[.,]\d+)?)\s*([^\s]{1,8})$/;
 
 function isFiniteNumber(value) {
   return typeof value === 'number' && Number.isFinite(value);
@@ -36,20 +72,23 @@ export function toMinor(rubles) {
   return minor > 0 ? minor : null;
 }
 
-// Разбор меры. Не разобралось — не выдумываем: единица как есть, значение null.
+// Разбор меры. Не разобралось или единицы нет в закрытом списке — не выдумываем:
+// и значение, и единица остаются null («мера неизвестна»).
 export function parseAmount(amount) {
   if (typeof amount !== 'string') return { amountValue: null, unit: null };
   const text = amount.trim();
   if (!text) return { amountValue: null, unit: null };
 
   const m = AMOUNT_RE.exec(text);
-  if (!m) return { amountValue: null, unit: text.slice(0, 16) };
+  if (!m) return { amountValue: null, unit: null };
+
+  const unit = canonicalUnit(m[2]);
+  if (!unit) return { amountValue: null, unit: null };
 
   const value = Number(m[1].replace(',', '.'));
-  return {
-    amountValue: Number.isFinite(value) ? value : null,
-    unit: m[2].toLowerCase(),
-  };
+  if (!Number.isFinite(value) || value <= 0) return { amountValue: null, unit: null };
+
+  return { amountValue: value, unit };
 }
 
 // Категория скидки → метка во flags. Пусто/негодно → метки нет.

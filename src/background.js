@@ -14,6 +14,7 @@
 import { createStore, browserArea, KEYS } from './lib/storage.js';
 import { isCollecting } from './lib/consent.js';
 import { isoLocal, hourFromTs, observationKey } from './lib/time.js';
+import { UNITS } from './lib/product.js';
 
 export const MESSAGE_PRODUCTS = 'fp:products';
 export const MESSAGE_STATE = 'fp:state';
@@ -25,10 +26,16 @@ export const SHOPS = Object.freeze(['lavka']);
 const MAX_BATCH = 500;
 
 const SKU_RE = /^[A-Za-z0-9_-]{6,64}$/;
-const UNIT_RE = /^[^\s]{1,16}$/;
 const FLAG_RE = /^[a-z0-9:_-]{1,64}$/i;
 const ZKEY_RE = /^[a-z0-9_-]{1,32}:[A-Za-z0-9._-]{1,64}@[0-9b-hj-kmnp-z]{6}$/;
 const GH5_RE = /^[0-9b-hj-kmnp-z]{5}$/;
+// Единица меры — только из закрытого списка (реш. 1b от 30.11.2026), того же,
+// что применяет product.js на клиенте. Приёмник не доверяет странице: набор
+// должен совпадать с обеих сторон, иначе запись отвергается.
+const UNITS_SET = new Set(UNITS);
+
+// Сколько товаров из пачки отброшено — для лога, а не для хранилища.
+const MAX_SKIPPED_LOG = 5;
 
 function isPositiveInt(value) {
   return Number.isInteger(value) && value > 0;
@@ -41,7 +48,7 @@ function isProduct(value) {
   if (typeof value.sku !== 'string' || !SKU_RE.test(value.sku)) return false;
   if (!isPositiveInt(value.priceMinor)) return false;
   if (value.baseMinor !== null && !isPositiveInt(value.baseMinor)) return false;
-  if (value.unit !== null && (typeof value.unit !== 'string' || !UNIT_RE.test(value.unit))) return false;
+  if (value.unit !== null && (typeof value.unit !== 'string' || !UNITS_SET.has(value.unit))) return false;
   if (value.amountValue !== null && typeof value.amountValue !== 'number') return false;
   if (!Array.isArray(value.flags) || value.flags.some((f) => typeof f !== 'string' || !FLAG_RE.test(f))) {
     return false;
@@ -67,8 +74,26 @@ export function createHandler({ store, log = () => {}, now = () => new Date() })
     if (!isZone(zone)) return { ok: false, error: 'bad_zone' };
     if (!Array.isArray(products) || products.length === 0) return { ok: false, error: 'bad_payload' };
     if (products.length > MAX_BATCH) return { ok: false, error: 'too_many_products' };
-    const invalid = products.find((p) => !isProduct(p));
-    if (invalid) return { ok: false, error: 'bad_product' };
+
+    // Одна битая позиция не имеет права унести всю пачку (реш. 2a от 30.11.2026):
+    // битые отбрасываем и говорим об этом числами, остальное сохраняем.
+    const valid = [];
+    const rejected = [];
+    for (const product of products) (isProduct(product) ? valid : rejected).push(product);
+    const skipped = rejected.length;
+    if (skipped) {
+      // В лог — только два поля, и только у первых нескольких: логи не место для
+      // содержимого чужой страницы.
+      const sample = rejected.slice(0, MAX_SKIPPED_LOG).map((p) => ({
+        sku: typeof p?.sku === 'string' ? p.sku.slice(0, 64) : null,
+        unit: typeof p?.unit === 'string' ? p.unit.slice(0, 16) : null,
+      }));
+      log('[fairprice] пропущено товаров в пачке:', skipped, sample);
+    }
+    if (!valid.length) {
+      // Сохранять нечего: ничего не пишем и не трогаем lastRead.
+      return { ok: true, saved: 0, skipped };
+    }
 
     // Гейт согласия: без согласия ничего не пишем. Иначе после отзыва в
     // хранилище снова появились бы данные, а серверная задача revoke — нет.
@@ -82,7 +107,7 @@ export function createHandler({ store, log = () => {}, now = () => new Date() })
     const observations = bag && typeof bag === 'object' ? bag : {};
 
     const keys = [];
-    for (const product of products) {
+    for (const product of valid) {
       const key = observationKey({ shop, sku: product.sku, zkey: zone.zkey, hour });
       if (!key) continue;
       // Перезаписываем по ключу: цена могла измениться, а нам нужна та, что
@@ -124,8 +149,8 @@ export function createHandler({ store, log = () => {}, now = () => new Date() })
       return { ok: false, error: 'no_consent' };
     }
 
-    log('[fairprice] observations', shop, keys.length);
-    return { ok: true, saved: keys.length };
+    log('[fairprice] observations', shop, keys.length, 'skipped', skipped);
+    return { ok: true, saved: keys.length, skipped };
   }
 
   // Чтение для попапа: только своё, ничего не пишем. Без согласия данных нет.

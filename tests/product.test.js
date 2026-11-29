@@ -51,11 +51,37 @@ test('parseAmount: единицы не приводятся к базовым', 
   assert.notDeepEqual(parseAmount('1 л'), { amountValue: 1000, unit: 'мл' });
 });
 
-test('parseAmount: неразобранное не выдумываем', () => {
+// Решение 1b от 30.11.2026: единица — только из закрытого списка. Не разобралось
+// или единицы нет в списке → «мера неизвестна», оба поля null. Произвольная строка
+// со страницы в конверт не попадает.
+test('parseAmount: неразобранное и единицы не из списка → мера неизвестна', () => {
   assert.deepEqual(parseAmount(''), { amountValue: null, unit: null });
   assert.deepEqual(parseAmount(null), { amountValue: null, unit: null });
   assert.deepEqual(parseAmount(42), { amountValue: null, unit: null });
-  assert.deepEqual(parseAmount('без меры'), { amountValue: null, unit: 'без меры' });
+  assert.deepEqual(parseAmount('без меры'), { amountValue: null, unit: null });
+  assert.deepEqual(parseAmount('10 ведёр'), { amountValue: null, unit: null });
+  assert.deepEqual(parseAmount('0 шт.'), { amountValue: null, unit: null });
+  assert.deepEqual(parseAmount('2 x 0,9 л'), { amountValue: null, unit: null });
+});
+
+test('parseAmount: список единиц закрытый и в разумных написаниях', () => {
+  assert.deepEqual(parseAmount('500 г'), { amountValue: 500, unit: 'г' });
+  assert.deepEqual(parseAmount('500 гр.'), { amountValue: 500, unit: 'г' });
+  assert.deepEqual(parseAmount('1 упак'), { amountValue: 1, unit: 'упак.' });
+  assert.deepEqual(parseAmount('2 уп.'), { amountValue: 2, unit: 'уп.' });
+  assert.deepEqual(parseAmount('1,5 л'), { amountValue: 1.5, unit: 'л' });
+  assert.deepEqual(parseAmount('10 ШТ.'), { amountValue: 10, unit: 'шт.' });
+  assert.deepEqual(parseAmount('3 м2'), { amountValue: 3, unit: 'м²' });
+  assert.deepEqual(parseAmount('10 шт.'), { amountValue: 10, unit: 'шт.' });
+  // Число вместо единицы списком не признаётся — мера неизвестна.
+  assert.deepEqual(parseAmount('10 50'), { amountValue: null, unit: null });
+});
+
+test('если мера неизвестна, значение меры тоже не пишем', () => {
+  const raw = { id: EGG.id, currentPrice: 130, amount: 'без меры' };
+  const out = normalizeProduct(raw, { shop: 'lavka' });
+  assert.equal(out.unit, null);
+  assert.equal(out.amountValue, null);
 });
 
 test('discountFlag: известные категории → метка', () => {

@@ -71,7 +71,7 @@ test('батч с согласием записывается, час берёт
     zone: ZONE,
     products: [product(SKU_A), product(SKU_B, 11600, 12900)],
   });
-  assert.deepEqual(reply, { ok: true, saved: 2 });
+  assert.deepEqual(reply, { ok: true, saved: 2, skipped: 0 });
 
   const hour = hourFromTs(isoLocal(NOW));
   const bag = area.snapshot()['fp:observations'];
@@ -149,14 +149,40 @@ test('валидация: чужая площадка, битая зона, би
   });
   assert.deepEqual(await handle({ ...base, products: [] }), { ok: false, error: 'bad_payload' });
   assert.deepEqual(await handle({ ...base, products: null }), { ok: false, error: 'bad_payload' });
+  // Битые позиции больше не топят пачку (реш. 2a от 30.11.2026).
   assert.deepEqual(await handle({ ...base, products: [{ ...product(SKU_A), sku: 'x' }] }), {
-    ok: false,
-    error: 'bad_product',
+    ok: true,
+    saved: 0,
+    skipped: 1,
   });
   assert.deepEqual(await handle({ ...base, products: [{ ...product(SKU_A), priceMinor: 0 }] }), {
-    ok: false,
-    error: 'bad_product',
+    ok: true,
+    saved: 0,
+    skipped: 1,
   });
+});
+
+// Решение 1b от 30.11.2026: единица меры — только из закрытого списка.
+test('валидация: мера не из закрытого списка — товар отброшен, остальные записаны', async () => {
+  const { area, handle } = await grantedStore();
+  const bad = { ...product(SKU_B), unit: 'без меры', amountValue: null };
+  const ok = product(SKU_A);
+  const reply = await handle({ type: MESSAGE_PRODUCTS, shop: 'lavka', zone: ZONE, products: [bad, ok] });
+
+  assert.deepEqual(reply, { ok: true, saved: 1, skipped: 1 });
+  const bag = area.snapshot()['fp:observations'];
+  assert.equal(Object.keys(bag).length, 1);
+  assert.equal(Object.values(bag)[0].sku, SKU_A);
+});
+
+test('валидация: битый только один товар из пачки — остальные не теряются', async () => {
+  const { area, handle } = await grantedStore();
+  const many = Array.from({ length: 200 }, (_, i) => product(`sku${String(i).padStart(6, '0')}`));
+  many[137] = { ...many[137], flags: 'не массив' };
+
+  const reply = await handle({ type: MESSAGE_PRODUCTS, shop: 'lavka', zone: ZONE, products: many });
+  assert.deepEqual(reply, { ok: true, saved: 199, skipped: 1 });
+  assert.equal(Object.keys(area.snapshot()['fp:observations']).length, 199);
 });
 
 test('валидация: потолок на размер пачки', async () => {
