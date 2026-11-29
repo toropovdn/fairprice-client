@@ -1,0 +1,10 @@
+{
+  "name": "fairprice-client",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "description": "Расширение fairprice: локальное сравнение цены своей сессии с каталожной ценой.",
+  "scripts": {
+    "test": "node --test"
+  }
+}

@@ -1,0 +1,36 @@
+{
+  "manifest_version": 3,
+  "name": "fairprice",
+  "version": "0.0.1",
+  "description": "Показывает, насколько цена на товар завышена лично для вас: сравнивает цену вашей сессии с каталожной ценой в том же адресе.",
+  "permissions": ["storage", "alarms"],
+  "minimum_chrome_version": "121",
+  "host_permissions": ["https://lavka.yandex.ru/*"],
+  "background": {
+    "service_worker": "src/background.js",
+    "type": "module",
+    "scripts": ["src/background.js"]
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://lavka.yandex.ru/*"],
+      "js": ["src/content/loader.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": ["src/adapters/*.js"],
+      "matches": ["https://lavka.yandex.ru/*"]
+    }
+  ],
+  "action": {
+    "default_title": "fairprice"
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "fairprice@example.invalid",
+      "strict_min_version": "127.0"
+    }
+  }
+}
