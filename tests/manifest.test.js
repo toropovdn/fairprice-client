@@ -100,3 +100,39 @@ test('version совпадает с package.json', () => {
   assert.equal(chrome.version, pkg.version);
   assert.equal(firefox.version, pkg.version);
 });
+
+// Content script — не модуль, поэтому адаптер и groups.js приезжают динамическим
+// import() по runtime.getURL(). Файл, которого нет в web_accessible_resources,
+// грузится только в тесте: в браузере такой import() молча падает.
+test('всё, что content script импортирует динамически, объявлено доступным', async () => {
+  const loader = await readFile(path.join(dir, '..', 'src', 'content', 'loader.js'), 'utf8');
+  const imported = [...loader.matchAll(/import\(api\.runtime\.getURL\('([^']+)'\)\)/g)]
+    .map((m) => m[1]);
+  assert.ok(imported.includes('src/lib/groups.js'), 'groups.js не импортируется загрузчиком');
+
+  // Адаптеры подгружаются по списку ADAPTERS — он должен указывать на живые файлы,
+  // иначе расширение молча перестанет видеть площадку.
+  const adapters = [...loader.matchAll(/\{\s*path:\s*'([^']+)'\s*\}/g)].map((m) => m[1]);
+  assert.ok(adapters.length >= 1, 'список ADAPTERS не найден');
+  for (const file of adapters) {
+    await readFile(path.join(dir, '..', file), 'utf8');
+  }
+
+  for (const [label, m] of [['Chrome', chrome], ['Firefox', firefox]]) {
+    const patterns = m.web_accessible_resources.flatMap((entry) => entry.resources);
+    for (const file of imported) {
+      assert.ok(patterns.includes(file), `${label}: ${file} нет в web_accessible_resources`);
+    }
+    assert.ok(
+      patterns.includes('src/adapters/*.js'),
+      `${label}: адаптеры не объявлены доступными для import()`,
+    );
+    for (const entry of m.web_accessible_resources) {
+      assert.deepEqual(
+        entry.matches,
+        ['https://lavka.yandex.ru/*'],
+        `${label}: доступ к ресурсам расширения должен быть только с allow-list площадок`,
+      );
+    }
+  }
+});

@@ -126,6 +126,14 @@ test('zoneKeyFromDepot: shop нормализуется по пробелам, �
   assert.equal(zoneKeyFromDepot(null, REAL.depotId, REAL.lat, REAL.lon), null);
 });
 
+// Регистр совпадает с приёмником: ZKEY_RE в src/background.js флаг /i не имеет,
+// поэтому 'LAVKA...' здесь собираться не должен — иначе батч молча отвергнется.
+test('zoneKeyFromDepot: shop в верхнем регистре отвергается, а не собирается', () => {
+  assert.equal(zoneKeyFromDepot('LAVKA', REAL.depotId, REAL.lat, REAL.lon), null);
+  assert.equal(zoneKeyFromDepot('Lavka', REAL.depotId, REAL.lat, REAL.lon), null);
+  assert.equal(resolveZone({ shop: 'LAVKA', depotId: REAL.depotId, coords: { lat: REAL.lat, lon: REAL.lon } }), null);
+});
+
 // Главное решение от 29.11.2026: ключ строго составной. Нет любой части — нет ключа.
 test('zoneKeyFromDepot: строго обе части — без depotId ключа нет', () => {
   assert.equal(zoneKeyFromDepot('lavka', null, REAL.lat, REAL.lon), null);

@@ -24,7 +24,7 @@
   ],
   "web_accessible_resources": [
     {
-      "resources": ["src/adapters/*.js"],
+      "resources": ["src/adapters/*.js", "src/lib/groups.js"],
       "matches": ["https://lavka.yandex.ru/*"]
     }
   ],

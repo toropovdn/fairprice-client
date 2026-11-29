@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createStore, KEYS } from '../src/lib/storage.js';
-import { grant, deny } from '../src/lib/consent.js';
+import { grant, deny, revoke } from '../src/lib/consent.js';
 import { createHandler, MESSAGE_PRODUCTS, MESSAGE_STATE } from '../src/background.js';
 import { isoLocal, hourFromTs } from '../src/lib/time.js';
 
@@ -199,6 +199,42 @@ test('гонка: отзыв между проверкой согласия и �
   assert.equal(reply.error, 'no_consent');
   assert.equal(area.snapshot()['fp:observations'], undefined);
   assert.equal(area.snapshot()['fp:last_read'], undefined);
+});
+
+// Тот же класс гонки, но через отзыв: revoke делает clearAll и оставляет задачу
+// revoke. Проверяем, что компенсирующая проверка возвращает инвариант «после
+// отзыва в хранилище только согласие и задача revoke», а install_h не теряется.
+test('гонка: отзыв (revoke) между проверкой согласия и записью — записи снимаются', async () => {
+  const area = fakeArea();
+  const store = createStore(area);
+  await grant(store, '2026-11-29T21:00:00+03:00');
+  await store.set(KEYS.installH, 'h-abc123'); // соль уже была: отзыву есть что отзывать
+
+  const nativeSet = area.set.bind(area);
+  let triggered = false;
+  area.set = async (items) => {
+    if (!triggered && Object.prototype.hasOwnProperty.call(items, 'fp:observations')) {
+      triggered = true;
+      await nativeSet(items); // наша запись успевает лечь
+      await revoke(store, '2026-11-29T21:00:05+03:00'); // а следом — отзыв
+      return;
+    }
+    await nativeSet(items);
+  };
+  const handle = createHandler({ store, now: () => NOW });
+
+  const reply = await handle({ type: MESSAGE_PRODUCTS, shop: 'lavka', zone: ZONE, products: [product(SKU_A)] });
+  assert.equal(reply.ok, false);
+  assert.equal(reply.error, 'no_consent');
+
+  const snap = area.snapshot();
+  assert.equal(snap['fp:observations'], undefined);
+  assert.equal(snap['fp:last_read'], undefined);
+  assert.equal(snap['fp:salt'], undefined);
+  assert.equal(snap['fp:consent'].state, 'revoked');
+  assert.deepEqual(snap['fp:queue'].map((task) => task.type), ['revoke']);
+  assert.equal(snap['fp:queue'][0].install_h, 'h-abc123');
+  assert.deepEqual(Object.keys(snap).sort(), ['fp:consent', 'fp:queue']);
 });
 
 test('состояние для попапа: без согласия список пуст', async () => {

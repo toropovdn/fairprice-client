@@ -8,8 +8,12 @@
 // Источник 2: перехваченные запросы (карточка товара) — присылает bridge.js
 //             в главном мире через window.postMessage.
 //
+// Раскладка товаров по зонам — в ./lib/groups.js (там же объяснение, почему
+// группы ведутся по zkey, а не одной кучей).
+//
 // Классический скрипт: content_scripts не поддерживают ES-модули, поэтому
-// адаптер подгружается динамическим import() из web_accessible_resources.
+// адаптер и groups.js подгружаются динамическим import() из
+// web_accessible_resources.
 
 (async () => {
   const api = globalThis.browser ?? globalThis.chrome;
@@ -30,6 +34,8 @@
 
   const url = String(location.href);
 
+  const { createGroups } = await import(api.runtime.getURL('src/lib/groups.js'));
+
   let adapter = null;
   for (const entry of ADAPTERS) {
     let mod;
@@ -49,34 +55,22 @@
 
   if (!adapter) return;
 
-  // Товары по sku: страница отдаёт одни и те же позиции несколько раз
-  // (список + сопутствующие), а в конверте дубликаты не нужны.
-  const products = new Map();
+  // Последняя известная зона и товары, разложенные по её ключу.
   let zone = null;
+  const groups = createGroups();
   let timer = null;
-
-  function mergeProducts(list) {
-    if (!Array.isArray(list)) return false;
-    let changed = false;
-    for (const product of list) {
-      if (!product || typeof product.sku !== 'string') continue;
-      if (products.has(product.sku)) continue;
-      products.set(product.sku, product);
-      changed = true;
-    }
-    return changed;
-  }
 
   function readState() {
     let changed = false;
     try {
-      if (typeof adapter.readProducts === 'function') {
-        changed = mergeProducts(adapter.readProducts()) || changed;
-      }
+      // Зона — до товаров: иначе товары лягут в группу предыдущей зоны.
       if (typeof adapter.readZoneHint === 'function') {
         // Зона строго составная: неполная зона — это null, а не «почти зона».
         const found = adapter.readZoneHint();
         if (found && found.zkey) zone = found;
+      }
+      if (typeof adapter.readProducts === 'function') {
+        changed = groups.merge(zone, adapter.readProducts());
       }
     } catch (error) {
       console.warn('[fairprice] чтение состояния страницы:', error);
@@ -91,18 +85,27 @@
 
   async function flush() {
     timer = null;
-    const list = [...products.values()];
-    // Без зоны конверт бессмысленен: сравнивать нечего (§6 SPEC). Не отправляем.
-    if (!list.length || !zone) return;
-    try {
-      await api.runtime.sendMessage({
-        type: 'fp:products',
-        shop: adapter.id,
-        zone,
-        products: list,
-      });
-    } catch (error) {
-      console.warn('[fairprice] background недоступен:', error);
+    for (const { zkey, zone: groupZone, products } of groups.snapshot()) {
+      // Без товаров группа ничего не значит. Без зоны группа не появилась бы.
+      if (!products.length) continue;
+      let reply = null;
+      try {
+        reply = await api.runtime.sendMessage({
+          type: 'fp:products',
+          shop: adapter.id,
+          zone: groupZone,
+          products,
+        });
+      } catch (error) {
+        // background недоступен (перезапуск service worker) — оставим до следующего
+        // события страницы, чтобы не потерять наблюдение.
+        console.warn('[fairprice] background недоступен:', error);
+        continue;
+      }
+      // Ответ пришёл — background либо записал, либо отказал по своему правилу
+      // (нет согласия, слишком большая пачка). Повторять нечего: он сам сообщил.
+      // undefined означает, что слушателя нет вообще — тогда оставляем как есть.
+      if (reply !== undefined) groups.settled(zkey);
     }
   }
 
@@ -128,9 +131,9 @@
       console.warn('[fairprice] разбор перехваченного ответа:', error);
       return;
     }
-    const gotProducts = mergeProducts(parsed?.products);
+
     if (parsed?.zone && parsed.zone.zkey) zone = parsed.zone;
-    if (gotProducts || parsed?.zone) schedule();
+    if (groups.merge(zone, parsed?.products)) schedule();
   });
 
   // Серверное состояние могло приехать вместе с документом — читаем сразу.
