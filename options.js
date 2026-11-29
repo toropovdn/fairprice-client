@@ -15,6 +15,23 @@ const STATE_LABEL = {
   revoked: 'отозвано',
 };
 
+// Диагностика: как браузер сейчас оценивает разрешение на геолокацию.
+const GEO_PERMISSION_LABEL = {
+  granted: 'разрешено',
+  prompt: 'будет запрошено',
+  denied: 'запрещено',
+};
+
+// Символические имена кодов ошибки GeolocationPositionError.
+const GEO_ERROR_NAME = {
+  1: 'PERMISSION_DENIED',
+  2: 'POSITION_UNAVAILABLE',
+  3: 'TIMEOUT',
+};
+
+const GEO_PERMISSION_HINT =
+  'Проверьте разрешение на геолокацию: chrome://settings/content/location и разрешение для браузера в настройках системы';
+
 function byId(id) {
   return document.getElementById(id);
 }
@@ -33,7 +50,12 @@ function geolocate() {
     }
     navigator.geolocation.getCurrentPosition(
       (pos) => resolve({ lat: pos.coords.latitude, lon: pos.coords.longitude }),
-      (err) => reject(new Error(err && err.message ? err.message : 'не удалось получить координаты')),
+      (err) => {
+        const error = new Error(err && err.message ? err.message : 'не удалось получить координаты');
+        // Код (1/2/3) нужен для диагностики: без него причину не отличить.
+        if (err && typeof err.code === 'number') error.geoCode = err.code;
+        reject(error);
+      },
       // Зоне хватает ~11 м (округление до 4 знаков), поэтому высокой точности не
       // просим: дешевле, быстрее и не тянет спутники. Свежее получаса не нужно.
       { enableHighAccuracy: false, timeout: 10000, maximumAge: 300000 },
@@ -45,6 +67,34 @@ async function refreshConsent(store) {
   const state = await readStatus(store);
   const node = byId('consent-state');
   if (node) node.textContent = STATE_LABEL[state] ?? state;
+}
+
+// Диагностика разрешения: только показываем состояние, ничего не блокируем.
+async function refreshGeolocationPermission() {
+  if (!navigator.permissions || !navigator.permissions.query) {
+    setStatus('geo-permission', 'неизвестно');
+    return;
+  }
+  try {
+    const status = await navigator.permissions.query({ name: 'geolocation' });
+    setStatus('geo-permission', GEO_PERMISSION_LABEL[status.state] ?? status.state);
+  } catch {
+    // Запрос состояния не удался — это не мешает работе, просто «неизвестно».
+    setStatus('geo-permission', 'неизвестно');
+  }
+}
+
+// Текст ошибки для «Зона»: с кодом и именем для ошибок геолокации.
+function formatZoneError(error) {
+  const code = error && typeof error.geoCode === 'number' ? error.geoCode : null;
+  if (code === null) {
+    // Прежний текст: сюда попадают ошибки без кода (например, API недоступен).
+    return `Не получилось определить зону: ${error.message}. Разрешите доступ к геолокации и попробуйте снова.`;
+  }
+  const name = GEO_ERROR_NAME[code] ?? 'UNKNOWN';
+  let text = `Не получилось определить зону. Код ошибки: ${code} (${name}). ${error.message}`;
+  if (code === 1) text += ` ${GEO_PERMISSION_HINT}`;
+  return text;
 }
 
 async function onDetectZone(store) {
@@ -69,10 +119,7 @@ async function onDetectZone(store) {
     });
     setStatus('zone-status', `Ключ зоны: ${zone.zkey}`);
   } catch (error) {
-    setStatus(
-      'zone-status',
-      `Не получилось определить зону: ${error.message}. Разрешите доступ к геолокации и попробуйте снова.`,
-    );
+    setStatus('zone-status', formatZoneError(error));
   } finally {
     if (btn) btn.disabled = false;
   }
@@ -113,6 +160,8 @@ function init() {
   refreshConsent(store).catch((error) => {
     setStatus('consent-status', `Не удалось прочитать состояние: ${error.message}`);
   });
+
+  refreshGeolocationPermission();
 }
 
 if (typeof document !== 'undefined') init();
