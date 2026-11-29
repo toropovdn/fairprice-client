@@ -23,6 +23,8 @@ export const MESSAGE_STATE = 'fp:state';
 export const SHOPS = Object.freeze(['lavka']);
 
 // Потолок на пачку: защита от того, что со страницы прилетит бесконечный список.
+// Потолок — не отказ: лишнее отбрасывается и считается в skipped (реш. 2a от
+// 30.11.2026). Отвергать пачку целиком значило бы терять наблюдения из-за размера.
 const MAX_BATCH = 500;
 
 const SKU_RE = /^[A-Za-z0-9_-]{6,64}$/;
@@ -33,9 +35,6 @@ const GH5_RE = /^[0-9b-hj-kmnp-z]{5}$/;
 // что применяет product.js на клиенте. Приёмник не доверяет странице: набор
 // должен совпадать с обеих сторон, иначе запись отвергается.
 const UNITS_SET = new Set(UNITS);
-
-// Сколько товаров из пачки отброшено — для лога, а не для хранилища.
-const MAX_SKIPPED_LOG = 5;
 
 function isPositiveInt(value) {
   return Number.isInteger(value) && value > 0;
@@ -73,31 +72,30 @@ export function createHandler({ store, log = () => {}, now = () => new Date() })
     if (typeof shop !== 'string' || !allowed.has(shop)) return { ok: false, error: 'unknown_shop' };
     if (!isZone(zone)) return { ok: false, error: 'bad_zone' };
     if (!Array.isArray(products) || products.length === 0) return { ok: false, error: 'bad_payload' };
-    if (products.length > MAX_BATCH) return { ok: false, error: 'too_many_products' };
+    const overflow = products.length > MAX_BATCH ? products.length - MAX_BATCH : 0;
+    const incoming = overflow ? products.slice(0, MAX_BATCH) : products;
+
+    // Гейт согласия: без согласия ничего не пишем и отвечаем одинаково — независимо
+    // от того, годные товары в пачке или нет. Иначе после отзыва в хранилище снова
+    // появились бы данные, а серверная задача revoke — нет.
+    if (!(await isCollecting(store))) return { ok: false, error: 'no_consent' };
 
     // Одна битая позиция не имеет права унести всю пачку (реш. 2a от 30.11.2026):
     // битые отбрасываем и говорим об этом числами, остальное сохраняем.
     const valid = [];
-    const rejected = [];
-    for (const product of products) (isProduct(product) ? valid : rejected).push(product);
-    const skipped = rejected.length;
-    if (skipped) {
-      // В лог — только два поля, и только у первых нескольких: логи не место для
-      // содержимого чужой страницы.
-      const sample = rejected.slice(0, MAX_SKIPPED_LOG).map((p) => ({
-        sku: typeof p?.sku === 'string' ? p.sku.slice(0, 64) : null,
-        unit: typeof p?.unit === 'string' ? p.unit.slice(0, 16) : null,
-      }));
-      log('[fairprice] пропущено товаров в пачке:', skipped, sample);
+    let rejected = overflow;
+    for (const product of incoming) {
+      if (isProduct(product)) valid.push(product);
+      else rejected += 1;
     }
+    const skipped = rejected;
+    // В лог — только число. Содержимое отвергнутой позиции в лог не пишем: оно
+    // пришло со страницы, а логи живут дольше и читаются другими.
+    if (skipped) log('[fairprice] пропущено товаров в пачке:', skipped, 'из', products.length);
     if (!valid.length) {
       // Сохранять нечего: ничего не пишем и не трогаем lastRead.
       return { ok: true, saved: 0, skipped };
     }
-
-    // Гейт согласия: без согласия ничего не пишем. Иначе после отзыва в
-    // хранилище снова появились бы данные, а серверная задача revoke — нет.
-    if (!(await isCollecting(store))) return { ok: false, error: 'no_consent' };
 
     const ts = isoLocal(now());
     const hour = hourFromTs(ts);

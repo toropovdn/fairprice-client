@@ -52,6 +52,21 @@ async function grantedStore(initial = {}) {
   return { area, store, handle: createHandler({ store, now: () => NOW }) };
 }
 
+// Без согласия ответ не должен зависеть от содержимого пачки: иначе по ответу
+// можно было бы понять, что за товары человек смотрит.
+test('без согласия пачка из одних битых товаров тоже даёт no_consent', async () => {
+  const area = fakeArea();
+  const store = createStore(area);
+  const handle = createHandler({ store, now: () => NOW });
+  const broken = { ...product(SKU_A), sku: 'x' };
+
+  assert.deepEqual(
+    await handle({ type: MESSAGE_PRODUCTS, shop: 'lavka', zone: ZONE, products: [broken] }),
+    { ok: false, error: 'no_consent' },
+  );
+  assert.equal(area.snapshot()['fp:observations'], undefined);
+});
+
 test('батч без согласия не пишется вообще', async () => {
   const area = fakeArea();
   const store = createStore(area);
@@ -185,13 +200,16 @@ test('валидация: битый только один товар из па�
   assert.equal(Object.keys(area.snapshot()['fp:observations']).length, 199);
 });
 
-test('валидация: потолок на размер пачки', async () => {
-  const { handle } = await grantedStore();
+// Решение 2a от 30.11.2026: потолок не отвергает пачку, а усекает её — лишнее
+// считается пропущенным, первые 500 сохраняются.
+test('валидация: пачка длиннее потолка усекается, лишнее уходит в skipped', async () => {
+  const { area, handle } = await grantedStore();
   const many = Array.from({ length: 501 }, (_, i) => product(`sku${String(i).padStart(6, '0')}`));
-  assert.deepEqual(
-    await handle({ type: MESSAGE_PRODUCTS, shop: 'lavka', zone: ZONE, products: many }),
-    { ok: false, error: 'too_many_products' },
-  );
+  const reply = await handle({ type: MESSAGE_PRODUCTS, shop: 'lavka', zone: ZONE, products: many });
+
+  assert.deepEqual(reply, { ok: true, saved: 500, skipped: 1 });
+  assert.equal(Object.keys(area.snapshot()['fp:observations']).length, 500);
+  assert.equal(area.snapshot()['fp:last_read'].count, 500);
 });
 
 test('валидация: неизвестное сообщение и мусор', async () => {

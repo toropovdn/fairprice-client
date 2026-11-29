@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  UNITS,
+  UNIT_ALIASES,
   toMinor,
   parseAmount,
   discountFlag,
@@ -9,7 +11,8 @@ import {
   normalizeProducts,
 } from '../src/lib/product.js';
 
-// Реальный товар из разбора HAR от 29.11.2026 (карточка, ул. Обручева).
+// Товар из разбора HAR от 29.11.2026 (карточка). Название и адрес в фикстуру
+// намеренно не переносим: тест должен проверять белый список, а не хранить их.
 const EGG = {
   id: '55ed76e6da8941c0bab1218787e45877000200010001',
   title: 'Яйцо СО <notr>Из Лавки</notr>',
@@ -75,6 +78,24 @@ test('parseAmount: список единиц закрытый и в разумн
   assert.deepEqual(parseAmount('10 шт.'), { amountValue: 10, unit: 'шт.' });
   // Число вместо единицы списком не признаётся — мера неизвестна.
   assert.deepEqual(parseAmount('10 50'), { amountValue: null, unit: null });
+});
+
+// Синоним, который не проходит шаблон меры (длиннее 8 знаков, с пробелом),
+// недостижим: он лежал бы в коде мёртвым грузом.
+test('каждый синоним единицы достижим через разбор меры', () => {
+  for (const [alias, canonical] of Object.entries(UNIT_ALIASES)) {
+    assert.deepEqual(
+      parseAmount(`1 ${alias}`),
+      { amountValue: 1, unit: canonical },
+      `синоним «${alias}» недостижим`,
+    );
+  }
+});
+
+test('каждая единица списка даёт себя же', () => {
+  for (const unit of UNITS) {
+    assert.deepEqual(parseAmount(`1 ${unit}`), { amountValue: 1, unit }, `единица «${unit}»`);
+  }
 });
 
 test('если мера неизвестна, значение меры тоже не пишем', () => {
