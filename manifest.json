@@ -8,8 +8,7 @@
   "host_permissions": ["https://lavka.yandex.ru/*"],
   "background": {
     "service_worker": "src/background.js",
-    "type": "module",
-    "scripts": ["src/background.js"]
+    "type": "module"
   },
   "content_scripts": [
     {
