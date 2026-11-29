@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <title>fairprice — настройки</title>
+  <link rel="stylesheet" href="options.css">
+</head>
+<body>
+  <main>
+    <h1>fairprice</h1>
+
+    <section>
+      <h2>Зона</h2>
+      <p>
+        Координаты нужны только чтобы построить ключ зоны; хранятся у вас,
+        округлены до 4 знаков ≈ 11 м, наружу не уходят.
+      </p>
+      <button id="zone-btn" type="button">Определить зону</button>
+      <p id="zone-status" role="status"></p>
+    </section>
+
+    <section>
+      <h2>Согласие</h2>
+      <p>Текущее состояние: <span id="consent-state">…</span></p>
+      <button id="grant-btn" type="button">Дать согласие</button>
+      <button id="revoke-btn" type="button">Отозвать согласие</button>
+      <p id="consent-status" role="status"></p>
+    </section>
+  </main>
+
+  <script src="options.js" type="module"></script>
+</body>
+</html>

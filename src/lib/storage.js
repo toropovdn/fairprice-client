@@ -13,6 +13,7 @@ export const KEYS = Object.freeze({
   zone: 'zone',
   salt: 'salt',
   installKey: 'install_key',
+  installH: 'install_h',
   queue: 'queue',
   lastProduct: 'last_product',
 });

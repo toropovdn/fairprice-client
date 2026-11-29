@@ -6,6 +6,7 @@
 // очередью и описан в docs/SPEC.md §5.
 
 import { createStore, browserArea, KEYS } from './lib/storage.js';
+import { isCollecting } from './lib/consent.js';
 
 export const MESSAGE_PRODUCT = 'fp:product';
 
@@ -38,7 +39,21 @@ export function createHandler({ store, log = () => {} }) {
     }
     if (!Array.isArray(product.promoFlags)) return { ok: false, error: 'bad_promo_flags' };
 
+    // Гейт согласия: без согласия ничего не пишем. Иначе после отзыва в
+    // хранилище снова появились бы данные, а серверная задача revoke — нет.
+    if (!(await isCollecting(store))) return { ok: false, error: 'no_consent' };
+
     await store.set(KEYS.lastProduct, { shop, product, seenAt: new Date().toISOString() });
+
+    // Компенсирующая проверка: между isCollecting() и записью есть await, и если
+    // ровно в этот момент пришёл отзыв, он уже сделал clearAll при state 'revoked'.
+    // Тогда наша запись нарушила бы инвариант «после отзыва в хранилище только
+    // согласие и задача revoke». Перечитываем согласие и при отзыве убираем запись.
+    if (!(await isCollecting(store))) {
+      await store.remove(KEYS.lastProduct);
+      return { ok: false, error: 'no_consent' };
+    }
+
     log('[fairprice] product', shop, product.sku, product.priceMinor);
     return { ok: true };
   };
