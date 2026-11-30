@@ -13,8 +13,10 @@
 //   - нет опознавательного (`shop`, `sku`, `ts`, `hour`, моя цена) → `null`: писать нечего;
 //   - значение есть, но недопустимо → `TypeError`: молча потерять наблюдение из-за
 //     своей опечатки хуже, чем упасть на месте;
-//   - `mode` в POC только `catalog`: резервные режимы (§4.1) в конверт не принимаются,
-//     чтобы конверт не описывал механизм, которого в коде нет.
+//   - `mode` — это описание механизма, которым получена чистая цена. Нет чистой
+//     цены (реш. 30.11.2026: в POC её источника нет) — `mode` равен `null`, а не
+//     `catalog`: записывать механизм, которого не было, значит класть в данные ложь;
+//     если `mode` всё же передан, он обязан быть из списка `MODES`.
 
 import { UNITS } from './product.js';
 import { hourFromTs } from './time.js';
@@ -192,7 +194,7 @@ export function buildEnvelope(input = {}) {
   const installH = check('installH', input.installH, isNonBlankString);
   const dayN = check('dayN', input.dayN, isPositiveInt);
   const pairId = check('pairId', input.pairId, (value) => UUID_V4_RE.test(value));
-  const mode = check('mode', input.mode, (value) => MODES.includes(value)) ?? 'catalog';
+  const mode = check('mode', input.mode, (value) => MODES.includes(value));
 
   return {
     v: ENVELOPE_VERSION,

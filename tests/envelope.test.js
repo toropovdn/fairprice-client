@@ -113,12 +113,22 @@ test('поля в конверте названы по-серверному: sna
 
 test('чего нет — то null, а не выдумка: остальное приходит параметрами', () => {
   const envelope = buildEnvelope(input());
-  for (const field of ['install_h', 'day_n', 'pair_id', 'device']) {
+  for (const field of ['install_h', 'day_n', 'pair_id', 'device', 'mode']) {
     assert.equal(envelope[field], null, field);
   }
-  assert.equal(envelope.mode, 'catalog');
   assert.equal(envelope.channel, 'web');
   assert.deepEqual(envelope.flags, []);
+});
+
+test('механизм чистой цены не выдумывается: нет чистой цены — нет и mode', () => {
+  // Реш. 30.11.2026: источника каталожной цены в POC нет, значит и описывать
+  // механизм нечего. 'catalog' в записи без каталожного запроса — ложь в данных,
+  // на которой потом построятся агрегаты.
+  assert.equal(buildEnvelope(input()).mode, null);
+  assert.equal(buildEnvelope(input({ prices: { mine: 25900 } })).mode, null);
+  // Если механизм всё-таки назван, он обязан быть из списка.
+  assert.equal(buildEnvelope(input({ mode: 'catalog' })).mode, 'catalog');
+  assert.throws(() => buildEnvelope(input({ mode: 'clean-profile' })), TypeError);
 });
 
 test('устройство описывается только ОС и браузером — без версий и модели', () => {

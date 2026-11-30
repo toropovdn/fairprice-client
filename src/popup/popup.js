@@ -3,6 +3,12 @@
 // Никаких сетевых запросов: единственный вызов — runtime.sendMessage к своему
 // background. Здесь же сознательно НЕТ вывода адреса: попап показывает только
 // ключ зоны, но никогда — координаты, улицу или дом.
+//
+// И здесь же сознательно НЕТ цены без скидки и «наценки» (реш. 30.11.2026):
+// перечёркнутая цена магазина — его собственное заявление, а не оценка
+// честности. Показывать разницу с ней как наценку значило бы повторять приём,
+// который мы проверяем. Наценка появится только из сравнения между
+// покупателями, и считать её будет сервер, а не попап.
 
 import { readStatus } from '../lib/consent.js';
 import { defaultStore } from '../lib/storage.js';
@@ -63,21 +69,13 @@ function renderRows(list) {
     const mine = document.createElement('td');
     mine.textContent = rubles(row.priceMinor);
 
-    const base = document.createElement('td');
-    base.textContent = rubles(row.baseMinor);
-    // База ниже моей цены означает, что персональная скидка сработала не в мою
-    // пользу относительно обычной цены — помечаем цветом, это и есть предмет.
-    if (Number.isInteger(row.baseMinor) && Number.isInteger(row.priceMinor) && row.priceMinor > row.baseMinor) {
-      base.className = 'up';
-    }
-
     const unit = document.createElement('td');
     unit.textContent = measure(row);
 
     const flags = document.createElement('td');
     flags.textContent = Array.isArray(row.flags) && row.flags.length ? row.flags.join(', ') : '—';
 
-    tr.append(sku, mine, base, unit, flags);
+    tr.append(sku, mine, unit, flags);
     tbody.append(tr);
   }
 }
