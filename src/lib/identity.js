@@ -65,14 +65,14 @@ export async function installHash(store, { crypto = globalThis.crypto } = {}) {
   const known = await store.get(KEYS.installH, null);
   if (isInstallH(known)) return known;
 
-  const salt = await ensureSecret(store, KEYS.salt, SALT_BYTES, crypto);
-  const key = await ensureSecret(store, KEYS.installKey, KEY_BYTES, crypto);
+  const salt = await ensureRandomHex(store, KEYS.salt, SALT_BYTES, crypto);
+  const key = await ensureRandomHex(store, KEYS.installKey, KEY_BYTES, crypto);
   const hash = await hmacHex(salt, key, crypto);
   await store.set(KEYS.installH, hash);
   return hash;
 }
 
-async function ensureSecret(store, name, bytes, crypto) {
+async function ensureRandomHex(store, name, bytes, crypto) {
   const existing = await store.get(name, null);
   if (typeof existing === 'string' && HEX_BYTES_RE.test(existing)) return existing;
   const fresh = randomHex(bytes, crypto);
