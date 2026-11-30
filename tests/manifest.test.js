@@ -101,6 +101,34 @@ test('version совпадает с package.json', () => {
   assert.equal(firefox.version, pkg.version);
 });
 
+// Адрес приёмника объявлен ровно в одном месте — src/lib/config.js. Манифест обязан
+// называть тот же хост: без host_permissions браузер отклонит запрос из service
+// worker, и сборка об этом не скажет ничего — отправка просто не будет работать.
+test('host_permissions — площадка плюс приёмник, ровно тот, что в конфиге', async () => {
+  const { RECEIVER_MATCH_PATTERN, RECEIVER_ORIGIN } = await import('../src/lib/config.js');
+  assert.equal(RECEIVER_MATCH_PATTERN, `${RECEIVER_ORIGIN}/*`);
+  for (const [label, m] of [['Chrome', chrome], ['Firefox', firefox]]) {
+    assert.deepEqual(
+      m.host_permissions,
+      ['https://lavka.yandex.ru/*', RECEIVER_MATCH_PATTERN],
+      `${label}: host_permissions разошёлся с конфигом приёмника`,
+    );
+  }
+});
+
+// Приёмнику не нужен доступ к ресурсам расширения: он только принимает POST.
+test('приёмник не попал в web_accessible_resources', async () => {
+  const { RECEIVER_ORIGIN } = await import('../src/lib/config.js');
+  for (const [label, m] of [['Chrome', chrome], ['Firefox', firefox]]) {
+    for (const entry of m.web_accessible_resources) {
+      assert.ok(
+        entry.matches.every((pattern) => !pattern.includes(RECEIVER_ORIGIN.replace('https://', ''))),
+        `${label}: приёмник не должен получать доступ к файлам расширения`,
+      );
+    }
+  }
+});
+
 // Content script — не модуль, поэтому адаптер и groups.js приезжают динамическим
 // import() по runtime.getURL(). Файл, которого нет в web_accessible_resources,
 // грузится только в тесте: в браузере такой import() молча падает.

@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 
 import { createStore, KEYS } from '../src/lib/storage.js';
 import { grant, deny, revoke } from '../src/lib/consent.js';
-import { createHandler, MESSAGE_PRODUCTS, MESSAGE_STATE } from '../src/background.js';
+import { createHandler, envelopeFromObservation, MESSAGE_PRODUCTS, MESSAGE_STATE, register } from '../src/background.js';
 import { isoLocal, hourFromTs } from '../src/lib/time.js';
+import { isEnvelope } from '../src/lib/envelope.js';
+import { ALARM_FLUSH, FLUSH_PERIOD_MIN } from '../src/lib/config.js';
 
 const ZONE = { zkey: 'lavka:108603@ucf3x0', gh5Coarse: 'ucf3x', source: 'depot' };
 const NOW = new Date(2026, 10, 29, 21, 0, 3);
@@ -336,4 +338,205 @@ test('KEYS покрывают всё, что пишет background', () => {
   const keys = Object.values(KEYS);
   assert.ok(keys.includes('observations'));
   assert.ok(keys.includes('last_read'));
+});
+
+// Шаг 6: проводка «наблюдение → конверт → очередь». Здесь очередь подменена
+// заглушкой: сама она проверяется в tests/queue.test.js, а тут важно, что
+// наблюдение превращается в конверт по контракту §5 и уходит в очередь.
+test('с очередью пачка превращается в конверты по контракту §5', async () => {
+  const area = fakeArea();
+  const store = createStore(area);
+  await grant(store, '2026-11-29T21:00:00+03:00');
+  const enqueued = [];
+  const queue = {
+    async enqueue(list) {
+      enqueued.push(...list);
+      return { queued: list.length, dropped: 0 };
+    },
+    async flush() {
+      return { ok: true, sent: enqueued.length };
+    },
+  };
+  const handle = createHandler({ store, now: () => NOW, queue });
+
+  const reply = await handle({
+    type: MESSAGE_PRODUCTS,
+    shop: 'lavka',
+    zone: ZONE,
+    products: [product(SKU_A), product(SKU_B, 11600, 12900)],
+  });
+  assert.deepEqual(reply, { ok: true, saved: 2, skipped: 0, queued: 2, sent: 2 });
+  assert.equal(enqueued.length, 2);
+
+  const hour = hourFromTs(isoLocal(NOW));
+  for (const env of enqueued) {
+    assert.equal(isEnvelope(env), true);
+    assert.equal(Object.keys(env).length, 17);
+    assert.equal(env.shop, 'lavka');
+    assert.equal(env.zone, ZONE.zkey);
+    assert.equal(env.gh5_coarse, 'ucf3x');
+    assert.equal(env.channel, 'web');
+    assert.equal(env.hour, hour);
+    assert.equal(env.ts, isoLocal(NOW));
+    // Чистой цены в POC нет: пара не образуется, механизм не выдумывается (§4.1).
+    assert.equal(env.mode, null);
+    assert.equal(env.pair_id, null);
+    assert.equal(env.price_minor.clean, null);
+    assert.equal(env.price_minor.catalog, null);
+    // Псевдоним установки существует до первой отправки (§6).
+    assert.match(env.install_h, /^[0-9a-f]{16}$/);
+    assert.equal(env.day_n, 1);
+    assert.equal(env.unit, 'шт.');
+    assert.equal(env.amount_value, 10);
+  }
+  assert.equal(enqueued[0].price_minor.mine, 13000);
+  assert.equal(enqueued[0].price_minor.base, 14500);
+  assert.equal(enqueued[1].price_minor.mine, 11600);
+});
+
+test('без согласия конверты не собираются вовсе', async () => {
+  const area = fakeArea();
+  const store = createStore(area);
+  const enqueued = [];
+  const queue = {
+    async enqueue(list) {
+      enqueued.push(...list);
+    },
+    async flush() {
+      return { ok: true, sent: 0 };
+    },
+  };
+  const handle = createHandler({ store, now: () => NOW, queue });
+
+  const reply = await handle({ type: MESSAGE_PRODUCTS, shop: 'lavka', zone: ZONE, products: [product(SKU_A)] });
+  assert.deepEqual(reply, { ok: false, error: 'no_consent' });
+  assert.equal(enqueued.length, 0);
+  assert.equal(area.snapshot()['fp:queue'], undefined);
+});
+
+// Чистая функция: конверт из наблюдения собирается без хранилища и без сети —
+// поэтому её и проверяем отдельно, включая то, чего в конверте быть не должно.
+test('конверт из наблюдения: ни адреса, ни координат, ни выдуманной пары', () => {
+  const env = envelopeFromObservation({
+    observation: {
+      shop: 'lavka',
+      sku: SKU_A,
+      zkey: ZONE.zkey,
+      gh5Coarse: ZONE.gh5Coarse,
+      hour: '2026-11-29T21',
+      ts: '2026-11-29T21:00:03+03:00',
+      priceMinor: 13000,
+      baseMinor: 14500,
+      unit: 'шт.',
+      amountValue: 10,
+      flags: ['card_price'],
+    },
+    installH: '0123456789abcdef',
+    dayN: 3,
+    device: { os: 'android', browser: 'firefox' },
+  });
+
+  assert.ok(isEnvelope(env));
+  assert.equal(env.install_h, '0123456789abcdef');
+  assert.equal(env.day_n, 3);
+  assert.deepEqual(env.device, { os: 'android', browser: 'firefox' });
+  // Точки координат в конверте быть не может: в нём только ключ зоны и грубая ячейка.
+  const json = JSON.stringify(env);
+  assert.ok(!json.includes('55.1'), 'координаты не должны попадать в конверт');
+  assert.ok(!/city|street|house|flat|домофон/i.test(json));
+  assert.equal(envelopeFromObservation({ observation: null }), null);
+});
+
+// Отзыв во время записи — редкий, но настоящий случай: он делает `clearAll`, и после
+// него в хранилище не должно остаться ничего, кроме согласия и задачи удаления.
+// Соль и псевдоним установки, записанные нами в этот же момент, тоже уходят.
+test('гонка: отзыв во время записи не оставляет в хранилище соль и псевдоним', async () => {
+  const area = fakeArea();
+  const store = createStore(area);
+  await grant(store, '2026-11-29T21:00:00+03:00');
+  const queue = {
+    async enqueue() {},
+    async flush() {
+      return { ok: true, sent: 0 };
+    },
+  };
+
+  const nativeSet = area.set.bind(area);
+  let triggered = false;
+  area.set = async (items) => {
+    if (!triggered && Object.prototype.hasOwnProperty.call(items, 'fp:observations')) {
+      triggered = true;
+      await nativeSet(items);
+      await revoke(store, '2026-11-29T21:00:05+03:00');
+      return;
+    }
+    await nativeSet(items);
+  };
+  const handle = createHandler({ store, now: () => NOW, queue });
+
+  const reply = await handle({ type: MESSAGE_PRODUCTS, shop: 'lavka', zone: ZONE, products: [product(SKU_A)] });
+  assert.deepEqual(reply, { ok: false, error: 'no_consent' });
+
+  const left = area.snapshot();
+  for (const gone of ['fp:observations', 'fp:last_read', 'fp:salt', 'fp:install_key', 'fp:install_h', 'fp:day_start']) {
+    assert.equal(left[gone], undefined, `${gone} должен быть удалён вместе с отзывом`);
+  }
+  // Задача удаления при этом уносит псевдоним на сервер: строки там уже есть (§7).
+  assert.equal(left['fp:consent'].state, 'revoked');
+  assert.equal(left['fp:queue'].length, 1);
+  assert.equal(left['fp:queue'][0].type, 'revoke');
+  assert.match(left['fp:queue'][0].install_h, /^[0-9a-f]{16}$/);
+});
+
+test('register ставит будильник отправки и слушает только его', async () => {
+  const area = fakeArea();
+  const store = createStore(area);
+  const created = [];
+  let onAlarm = null;
+  const alarms = {
+    create: (name, options) => created.push({ name, options }),
+    get: async () => null,
+    onAlarm: {
+      addListener: (fn) => {
+        onAlarm = fn;
+      },
+    },
+  };
+  let started = 0;
+  const runtime = {
+    onMessage: { addListener: () => {} },
+    onStartup: {
+      addListener: () => {
+        started += 1;
+      },
+    },
+    onInstalled: {
+      addListener: () => {
+        started += 1;
+      },
+    },
+  };
+  const flushed = [];
+  const queue = {
+    async enqueue() {},
+    async flush() {
+      flushed.push(1);
+      return { ok: true, sent: 0 };
+    },
+  };
+
+  register(runtime, { store, queue, alarms, log: () => {} });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(created.length, 1, 'будильник ставится один раз');
+  assert.equal(created[0].name, ALARM_FLUSH);
+  assert.equal(created[0].options.periodInMinutes, FLUSH_PERIOD_MIN);
+  assert.equal(started, 2, 'подписаны на старт и на установку');
+
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+  onAlarm({ name: ALARM_FLUSH });
+  await tick();
+  assert.equal(flushed.length, 1, 'будильник отправки отправляет');
+  onAlarm({ name: 'чужой-будильник' });
+  await tick();
+  assert.equal(flushed.length, 1, 'чужой будильник отправку не запускает');
 });

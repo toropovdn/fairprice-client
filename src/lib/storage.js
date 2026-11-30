@@ -14,7 +14,13 @@ export const KEYS = Object.freeze({
   salt: 'salt',
   installKey: 'install_key',
   installH: 'install_h',
+  // Начало первого дня наблюдений — из него считается `day_n` (реш. 3a от 30.11.2026).
+  dayStart: 'day_start',
   queue: 'queue',
+  // Сколько конвертов выброшено потолком очереди (реш. 5a от 30.11.2026).
+  // Счётчик, а не молчаливая потеря: «сколько наблюдений не доехало» должно быть
+  // видно числом, иначе о потере узнают только по пустому агрегату.
+  dropped: 'dropped',
   observations: 'observations',
   lastRead: 'last_read',
 });

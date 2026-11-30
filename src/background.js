@@ -1,9 +1,14 @@
 // Service worker (background).
 //
 // Шаг 3: принимаем «мою» цену и зону со страницы и складываем их локально.
-// Склейка пар и «чистая» цена — шаг 4, очередь и отправка — шаг 6. Наружу отсюда
-// по-прежнему ничего не уходит: сетевой контакт появится вместе с очередью
-// (контракт — docs/SPEC.md §5).
+// Шаг 4: склейка пар и «чистая» цена (`pair.js`); в POC чистой цены нет, поэтому
+// пара не образуется и конверт пишется как одиночное наблюдение (§4.1).
+// Шаг 6: проводка «наблюдение → конверт → очередь» и отправка (`queue.js`).
+//
+// Наружу отсюда уходит только то, что собрал `buildEnvelope` по контракту §5, и
+// только через очередь. Ни одно поле со страницы не попадает в конверт минуя
+// конверт: адрес, город и координаты туда попасть не могут по построению
+// (закрытый список полей проверяется тестом `envelope.test.js`).
 //
 // Дедупликация (решение от 29.11.2026): на товар не больше одной записи в час.
 // Ключ (shop, sku, zkey, hour) собирается из тех же полей, что и на сервере.
@@ -12,10 +17,16 @@
 // один человек даёт один голос в час, а не двести.
 
 import { createStore, browserArea, KEYS } from './lib/storage.js';
-import { isCollecting } from './lib/consent.js';
+import { isCollecting, readStatus } from './lib/consent.js';
 import { isoLocal, hourFromTs, observationKey } from './lib/time.js';
 import { UNITS } from './lib/product.js';
 import { isZkey, isGeohash } from './lib/zone.js';
+import { ALARM_FLUSH, FLUSH_PERIOD_MIN } from './lib/config.js';
+import { dayNumber, installHash } from './lib/identity.js';
+import { detectDevice } from './lib/device.js';
+import { buildEnvelope } from './lib/envelope.js';
+import { makePair } from './lib/pair.js';
+import { createQueue } from './lib/queue.js';
 
 export const MESSAGE_PRODUCTS = 'fp:products';
 export const MESSAGE_STATE = 'fp:state';
@@ -63,8 +74,94 @@ function isZone(value) {
   return true;
 }
 
-export function createHandler({ store, log = () => {}, now = () => new Date() }) {
+// Превращение наблюдения в конверт (§5). Функция чистая и экспортируется, потому
+// что это единственное место, где видно, **что именно** уходит наружу: тест
+// проверяет её без хранилища и без сети.
+//
+// Чистой цены в POC нет (§4.1), поэтому пара не образуется: гейт вызывается
+// намеренно и его отказ ничему не мешает — конверт всё равно собирается, просто
+// без `pair_id` и с пустыми `clean`/`catalog`/`mode` (реш. 5a от 30.11.2026).
+// Записывать сюда пару, которой не было, значило бы соврать в данных.
+export function envelopeFromObservation({ observation, installH = null, dayN = null, device = null } = {}) {
+  if (!observation || typeof observation !== 'object') return null;
+  const mine = {
+    sku: observation.sku,
+    zkey: observation.zkey,
+    ts: observation.ts,
+    priceMinor: observation.priceMinor,
+    unit: observation.unit ?? null,
+  };
+  const pair = makePair({ mine, clean: null });
+  return buildEnvelope({
+    shop: observation.shop,
+    sku: observation.sku,
+    zone: observation.zkey ?? null,
+    gh5Coarse: observation.gh5Coarse ?? null,
+    prices: {
+      mine: observation.priceMinor,
+      base: observation.baseMinor ?? null,
+      clean: null,
+      catalog: null,
+    },
+    unit: observation.unit ?? null,
+    amountValue: observation.amountValue ?? null,
+    channel: 'web',
+    ts: observation.ts,
+    hour: observation.hour,
+    installH,
+    dayN,
+    device,
+    flags: Array.isArray(observation.flags) ? observation.flags : [],
+    pairId: pair.ok ? pair.pairId : null,
+    mode: null,
+  });
+}
+
+export function createHandler({ store, log = () => {}, now = () => new Date(), queue = null }) {
   const allowed = new Set(SHOPS);
+
+  // Сборка конвертов для пачки. Чистой цены в POC нет, поэтому каждый конверт —
+  // одиночное наблюдение (§4.1).
+  //
+  // Возвращает null, если псевдоним установки получить не удалось: отправлять
+  // конверт без `install_h` значит нарушить обещание «удаление по install_h» (§7).
+  // Наблюдения при этом сохраняются локально — сбой отправки не должен стирать
+  // сам факт того, что человек видел эту цену.
+  async function collectEnvelopes({ products, shop: shopId, zone: z, ts: stamp, hour: bucket }) {
+    let installH = null;
+    let dayN = null;
+    try {
+      installH = await installHash(store);
+      dayN = await dayNumber(store, now());
+    } catch (error) {
+      log('[fairprice] псевдоним установки не получен, конверты не собраны:', String(error));
+      return null;
+    }
+    const device = detectDevice(globalThis.navigator?.userAgent ?? '');
+    const list = [];
+    for (const product of products) {
+      const envelope = envelopeFromObservation({
+        observation: {
+          shop: shopId,
+          sku: product.sku,
+          zkey: z.zkey,
+          gh5Coarse: z.gh5Coarse,
+          hour: bucket,
+          ts: stamp,
+          priceMinor: product.priceMinor,
+          baseMinor: product.baseMinor,
+          unit: product.unit,
+          amountValue: product.amountValue,
+          flags: product.flags,
+        },
+        installH,
+        dayN,
+        device,
+      });
+      if (envelope) list.push(envelope);
+    }
+    return list;
+  }
 
   async function writeBatch(message) {
     const { shop, zone, products } = message;
@@ -99,6 +196,14 @@ export function createHandler({ store, log = () => {}, now = () => new Date() })
     const ts = isoLocal(now());
     const hour = hourFromTs(ts);
     if (!hour) return { ok: false, error: 'bad_time' };
+
+    // Конверты собираем до записи наблюдений: сборка может упасть (недопустимое
+    // поле — это ошибка кода, а не данные со страницы), и тогда пачка не оставит
+    // после себя половину работы. Псевдоним установки берётся здесь же: он обязан
+    // существовать до первой отправки (§6), а первая отправка — вот эта.
+    const envelopes = queue
+      ? await collectEnvelopes({ products: valid, shop, zone, ts, hour })
+      : null;
 
     const bag = await store.get(KEYS.observations, null);
     const observations = bag && typeof bag === 'object' ? bag : {};
@@ -143,11 +248,47 @@ export function createHandler({ store, log = () => {}, now = () => new Date() })
     if (!(await isCollecting(store))) {
       await store.remove(KEYS.observations);
       await store.remove(KEYS.lastRead);
+      // Отзыв, в отличие от отказа, обязан оставить в хранилище ровно две записи:
+      // согласие и задачу удаления. Если он пришёл, пока мы собирали конверты,
+      // соль и псевдоним установки уже стёрты `clearAll` — и вернуться не должны.
+      // Отказ же, наоборот, соль сохраняет: иначе следующий отзыв не сможет удалить
+      // серверные строки, потому что нового `install_h` сервер не знает (§6, §7).
+      if ((await readStatus(store)) === 'revoked') {
+        await store.remove(KEYS.salt);
+        await store.remove(KEYS.installKey);
+        await store.remove(KEYS.installH);
+        await store.remove(KEYS.dayStart);
+      }
       return { ok: false, error: 'no_consent' };
     }
 
+    // Очередь и отправка (шаг 6). Отправляем сразу, не дожидаясь будильника:
+    // service worker в MV3 доживает только до конца события, и отложенная отправка
+    // могла бы не состояться вовсе. Ошибка сети пачку не отменяет: наблюдения уже
+    // записаны, а конверты лежат в очереди до следующей попытки.
+    let queued = 0;
+    let sent = 0;
+    if (queue && envelopes?.length) {
+      try {
+        await queue.enqueue(envelopes);
+        queued = envelopes.length;
+        const flushed = await queue.flush();
+        sent = flushed.sent;
+      } catch (error) {
+        // Пачка уже сохранена; сбой отправки — это не сбой сохранения.
+        log('[fairprice] отправка не удалась:', String(error));
+      }
+    }
+
     log('[fairprice] observations', shop, keys.length, 'skipped', skipped);
-    return { ok: true, saved: keys.length, skipped };
+    const reply = { ok: true, saved: keys.length, skipped };
+    // Поля про очередь появляются только тогда, когда очередь подключена: без неё
+    // (тесты, ручной разбор) ответ остаётся прежним.
+    if (queue) {
+      reply.queued = queued;
+      reply.sent = sent;
+    }
+    return reply;
   }
 
   // Чтение для попапа: только своё, ничего не пишем. Без согласия данных нет.
@@ -188,14 +329,64 @@ export function createHandler({ store, log = () => {}, now = () => new Date() })
   };
 }
 
-export function register(runtime, { store = createStore(browserArea()), log } = {}) {
-  const handle = createHandler({ store, log: log ?? ((...args) => console.debug(...args)) });
+// Подключение к браузеру. Очередь и будильник — часть шага 6; и то, и другое
+// необязательно, чтобы тесты могли собрать обработчик без браузера целиком.
+export function register(runtime, { store = createStore(browserArea()), log, queue = null, alarms = null } = {}) {
+  const logger = log ?? ((...args) => console.debug(...args));
+  const handle = createHandler({ store, log: logger, queue });
   runtime.onMessage.addListener((message, _sender, sendResponse) => {
     handle(message).then(sendResponse, (error) => sendResponse({ ok: false, error: String(error) }));
     return true; // ответ асинхронный
   });
+
+  const flushQuietly = () => {
+    if (!queue) return;
+    queue.flush().catch((error) => logger('[fairprice] отправка по будильнику не удалась:', String(error)));
+  };
+
+  // Будильник ставим только если его нет: `alarms.create` с тем же именем заменяет
+  // прежний будильник и сбрасывает отсчёт. Service worker просыпается на каждое
+  // событие, и если бы мы переставляли будильник при каждом пробуждении, он мог бы
+  // не сработать ни разу.
+  const ensureAlarm = () => {
+    if (!alarms || typeof alarms.create !== 'function') return;
+    const existing = typeof alarms.get === 'function' ? alarms.get(ALARM_FLUSH) : null;
+    Promise.resolve(existing)
+      .then((alarm) => {
+        if (!alarm) {
+          alarms.create(ALARM_FLUSH, {
+            periodInMinutes: FLUSH_PERIOD_MIN,
+            delayInMinutes: FLUSH_PERIOD_MIN,
+          });
+        }
+      })
+      .catch((error) => logger('[fairprice] будильник не поставлен:', String(error)));
+  };
+
+  if (alarms && typeof alarms.onAlarm?.addListener === 'function') {
+    alarms.onAlarm.addListener((alarm) => {
+      if (!alarm || alarm.name === ALARM_FLUSH) flushQuietly();
+    });
+  }
+  runtime.onStartup?.addListener(() => {
+    ensureAlarm();
+    flushQuietly();
+  });
+  runtime.onInstalled?.addListener(() => {
+    ensureAlarm();
+    flushQuietly();
+  });
+  ensureAlarm();
+
   return handle;
 }
 
-const runtime = (globalThis.chrome ?? globalThis.browser)?.runtime;
-if (runtime) register(runtime);
+const api = globalThis.chrome ?? globalThis.browser;
+if (api?.runtime) {
+  const store = createStore(browserArea());
+  const logger = (...args) => console.debug(...args);
+  // fetch передаём обёрткой, а не ссылкой: вызов `fetch` без получателя в браузере
+  // бросает «Illegal invocation».
+  const queue = createQueue({ store, fetch: (...args) => globalThis.fetch(...args), log: logger });
+  register(api.runtime, { store, log: logger, queue, alarms: api.alarms ?? null });
+}
