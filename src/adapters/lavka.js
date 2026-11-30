@@ -8,7 +8,7 @@
 //
 // Что отсюда уходит наружу — решает lib/product.js, и только он. Здесь мы
 // разбираем структуру страницы и НИЧЕГО не логируем: в этих JSON лежит полный
-// адрес доставки, включая код домофона (§2.1 SPEC).
+// адрес доставки (§2.1 SPEC).
 
 import { normalizeProducts, normalizeProduct } from '../lib/product.js';
 import { resolveZone } from '../lib/zone.js';
