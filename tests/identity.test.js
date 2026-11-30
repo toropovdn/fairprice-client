@@ -122,6 +122,18 @@ test('часы устройства уехали назад: номер дня �
   assert.equal(await dayNumber(store, new Date(at.getTime() - 3 * 3600 * 1000)), 1);
 });
 
+// Одного ограничения «не меньше единицы» мало: откат часов на вторые сутки вернул бы
+// двойку после уже выданной четвёрки, и сервер счёл бы это другим днём наблюдения
+// (замечание ревью 30.11.2026).
+test('номер дня не уменьшается и при откате часов на сутки', async () => {
+  const { store } = await setup();
+  const at = new Date(2026, 10, 30, 21, 0, 3);
+  assert.equal(await dayNumber(store, at), 1);
+  assert.equal(await dayNumber(store, new Date(at.getTime() + 3 * 24 * 3600 * 1000)), 4);
+  assert.equal(await dayNumber(store, new Date(at.getTime() + 2 * 24 * 3600 * 1000)), 4);
+  assert.equal(await dayNumber(store, new Date(at.getTime() + 4 * 24 * 3600 * 1000)), 5);
+});
+
 test('dayNumber требует валидный Date и не пишет мусор', async () => {
   const { area, store } = await setup();
   await assert.rejects(() => dayNumber(store, new Date('не дата')), TypeError);

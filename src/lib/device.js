@@ -30,6 +30,12 @@ const OS_RULES = Object.freeze([
 // ни того, ни другого. Поэтому сначала более узкие признаки, иначе все браузеры
 // окажутся «safari».
 const BROWSER_RULES = Object.freeze([
+  // iOS-сборки называют себя иначе: Edge — EdgiOS, Firefox — FxiOS. Без этих
+  // строк оба попали бы в «safari», потому что обе содержат слово Safari
+  // (замечание ревью 30.11.2026). Расширение на iOS не работает, но подпись
+  // в отчёте обязана быть верной.
+  [/EdgiOS\//i, 'edge'],
+  [/FxiOS\//i, 'firefox'],
   [/Edg[A-Z]?\//i, 'edge'],
   [/Firefox\//i, 'firefox'],
   [/Chrome\/|CriOS\//i, 'chrome'],

@@ -45,6 +45,18 @@ test('iPadOS представляется как Macintosh, но остаётс�
   assert.deepEqual(detectDevice(UA.ipadOs), { os: 'ios', browser: 'safari' });
 });
 
+// iOS-сборки называют себя иначе, и без отдельных правил обе попали бы в Safari,
+// потому что содержат слово Safari (замечание ревью 30.11.2026).
+test('iOS-сборки Edge и Firefox не превращаются в Safari', () => {
+  const edgiOS =
+    'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) EdgiOS/121.0 Mobile/15E148 Safari/604.1';
+  const fxIOS =
+    'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) FxiOS/121.0 Mobile/15E148 Safari/605.1.15';
+
+  assert.deepEqual(detectDevice(edgiOS), { os: 'ios', browser: 'edge' });
+  assert.deepEqual(detectDevice(fxIOS), { os: 'ios', browser: 'firefox' });
+});
+
 test('Firefox на Linux', () => {
   assert.deepEqual(detectDevice(UA.firefoxDesktop), { os: 'linux', browser: 'firefox' });
 });

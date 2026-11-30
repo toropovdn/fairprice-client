@@ -10,13 +10,26 @@
 // очереди 1000 конвертов, старые уходят в `dropped`; задача `revoke` всегда идёт
 // первой и не выбрасывается никогда.
 //
-// Две вещи, которые здесь сделаны намеренно и о которых стоит знать:
-//   1. отправка не идёт к приёмнику с cookies: `credentials: 'omit'`. Приёмнику
-//      незачем видеть сессию волонтёра, а нам — получать в свои логи что-то, кроме
-//      конверта. Свой host_permissions браузер и так разрешает явно;
-//   2. одновременный flush не запускается дважды (замок `inFlight`). Двойная
-//      отправка одной пачки — это не «лишний трафик», а удвоенный голос в агрегате:
-//      сервер считает по конвертам, и заметить дубль ему нечем.
+// Три вещи, которые здесь сделаны намеренно и о которых стоит знать (все три —
+// следствие ревью 30.11.2026):
+//
+//   1. **Изменения очереди идут через замок `withLock`.** Хранилище браузера — не
+//      транзакционная база: «прочитал — изменил — записал» из двух параллельных
+//      вызовов теряет одну из записей. Замок покрывает именно эти короткие участки,
+//      а не сетевой запрос.
+//   2. **Запрос уходит вне замка, а очередь правится по свежему снимку.** Снимок,
+//      прочитанный до POST, к моменту ответа уже устарел: за время запроса могли
+//      добавиться новые конверты, а отзыв согласия — заменить очередь целиком.
+//      Запись старого снимка вернула бы удалённое (воскресила бы конверты после
+//      отзыва) и стёрла бы добавленное. Поэтому после ответа очередь перечитывается,
+//      и из неё убираются ровно те задачи, которые ушли, по их ключам.
+//   3. **Отправка не идёт к приёмнику с cookies** (`credentials: 'omit'`): приёмнику
+//      незачем видеть сессию волонтёра. Там же `referrerPolicy: 'no-referrer'`.
+//
+// Чего замок не закрывает: если ответ «принято» пришёл, а запись очереди не успела
+// (worker остановили, диск отвалился), пачка уйдёт второй раз. Это не лечится на
+// клиенте — лечится на приёмнике: там уникальный индекс по
+// `(shop, sku, zone, hour, install_h)` и вставка «если такого ещё нет» (шаг 5, SPEC §6).
 
 import { BATCH_SIZE, QUEUE_CAP, receiverUrl, retryDelayMin } from './config.js';
 import { isCollecting } from './consent.js';
@@ -31,8 +44,34 @@ export const TASK_TYPES = Object.freeze(['envelope', 'revoke']);
 // остановила бы и запись наблюдений.
 const REQUEST_TIMEOUT_MS = 10000;
 
+// Коды, при которых повтор имеет смысл: 408 «не успел», 425 «слишком рано»,
+// 429 «слишком часто» — всё это просьбы подождать, а не «конверт плохой»
+// (замечание ревью 30.11.2026). Остальные 4xx — окончательный отказ.
+const RETRYABLE_4XX = Object.freeze([408, 425, 429]);
+
 function isRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+// Номер задачи. Нужен, чтобы после сетевого запроса найти в перечитанной очереди
+// ровно те задачи, которые ушли, — сравнение по ссылке здесь не работает, потому
+// что хранилище отдаёт копии.
+function newTaskId() {
+  const c = globalThis.crypto;
+  if (c && typeof c.randomUUID === 'function') return c.randomUUID();
+  const bytes = new Uint8Array(16);
+  if (c && typeof c.getRandomValues === 'function') c.getRandomValues(bytes);
+  else for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+// Ключ задачи в очереди. У задач, созданных здесь, есть `id`; задачу удаления
+// пишет `consent.js` (§7), и у неё `id` нет — тогда ключ собирается из её
+// собственных полей. Двух одинаковых отзывов с одной и той же секундой быть не
+// может, поэтому ключ остаётся различимым.
+export function taskKey(task) {
+  if (typeof task?.id === 'string' && task.id !== '') return task.id;
+  return `${task?.type ?? ''}|${task?.install_h ?? ''}|${task?.at ?? ''}`;
 }
 
 function taskTime(task) {
@@ -44,11 +83,23 @@ function isDue(task, nowMs) {
   return taskTime(task) <= nowMs;
 }
 
-function withRetry(task, nowMs) {
-  const tries = (Number.isInteger(task.tries) ? task.tries : 0) + 1;
-  task.tries = tries;
-  task.nextAt = isoLocal(new Date(nowMs + retryDelayMin(tries) * 60000));
-  return tries;
+// Потолок очереди: выбрасываются самые старые **конверты**. Задача удаления и всё
+// неизвестное остаётся — резать по живому можно только наблюдения, которых у
+// человека за сутки бывает сотни.
+export function applyCap(tasks, cap) {
+  const envelopes = tasks.filter((task) => task.type === 'envelope');
+  const excess = envelopes.length - cap;
+  if (excess <= 0) return { kept: tasks, dropped: 0 };
+  // Выбрасываем первые `excess` конвертов по порядку, а не по ключу: у задач,
+  // которые пишет не эта очередь, `id` может отсутствовать, и два таких конверта
+  // получили бы один ключ — тогда «по ключу» выбросило бы лишнее.
+  let seen = 0;
+  const kept = tasks.filter((task) => {
+    if (task.type !== 'envelope') return true;
+    seen += 1;
+    return seen > excess;
+  });
+  return { kept, dropped: excess };
 }
 
 // Порядок обработки: удаление — первым (реш. 7a). Порядок хранения при этом не
@@ -58,17 +109,6 @@ function splitByKind(tasks) {
     revokes: tasks.filter((task) => task.type === 'revoke'),
     envelopes: tasks.filter((task) => task.type === 'envelope'),
   };
-}
-
-// Потолок очереди: выбрасываются самые старые **конверты**. Задача удаления и всё
-// неизвестное остаётся — резать по живому можно только наблюдения, которых у
-// человека за сутки бывает сотни.
-export function applyCap(tasks, cap) {
-  const envelopes = tasks.filter((task) => task.type === 'envelope');
-  const excess = envelopes.length - cap;
-  if (excess <= 0) return { kept: tasks, dropped: 0 };
-  const doomed = new Set(envelopes.slice(0, excess));
-  return { kept: tasks.filter((task) => !doomed.has(task)), dropped: excess };
 }
 
 export function createQueue({
@@ -84,6 +124,19 @@ export function createQueue({
   if (typeof fetch !== 'function') throw new TypeError('queue: нужен fetch');
 
   let inFlight = null;
+  let gate = Promise.resolve();
+
+  // Замок на короткие изменения хранилища. Запросы к приёмнику идут вне замка:
+  // держать замок десять секунд на время HTTP означало бы задерживать запись
+  // наблюдений, а от гонки это не спасает — спасает перечитывание (см. ниже).
+  function withLock(job) {
+    const run = gate.then(job, job);
+    gate = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
 
   // Читаем очередь. Записи, которые не объекты (мусор в хранилище), отбрасываем и
   // **считаем**: молча удалять непонятное нельзя, но и держать в очереди строку или
@@ -109,8 +162,8 @@ export function createQueue({
   }
 
   // Один запрос к приёмнику. Возвращает не только «получилось/нет», но и признак
-  // «повторять бессмысленно»: 4xx (кроме 429) означает, что конверт не примут и
-  // на второй раз, — держать его в очереди значит копить мусор и жечь батарею.
+  // «повторять бессмысленно»: 400 означает, что конверт не примут и на второй раз,
+  // а 408/425/429 — что просят подождать.
   async function post(name, payload) {
     let response = null;
     try {
@@ -128,13 +181,19 @@ export function createQueue({
     }
     if (response && response.ok) return { ok: true, permanent: false, status: response.status ?? 0 };
     const status = Number.isInteger(response?.status) ? response.status : 0;
-    return { ok: false, permanent: status >= 400 && status < 500 && status !== 429, status };
+    const permanent = status >= 400 && status < 500 && !RETRYABLE_4XX.includes(status);
+    return { ok: false, permanent, status };
   }
 
   // Кладём конверты в очередь. Конверт, который не прошёл `isEnvelope`, — это
   // ошибка вызывающего, а не «данные со страницы»: молча копить непонятное в
   // очереди нельзя, иначе приёмник отвергнет всю пачку целиком.
-  async function enqueue(envelopes) {
+  //
+  // Согласие проверяется **после** записи, а не до неё: между проверкой и записью
+  // есть await, и если ровно в этот момент пришёл отзыв (он делает `clearAll`), наши
+  // конверты воскресили бы очередь. Поэтому пишем, перечитываем согласие и, если
+  // отзыва, убираем ровно то, что добавили (замечание ревью 30.11.2026).
+  async function runEnqueue(envelopes) {
     const items = Array.isArray(envelopes) ? envelopes : [envelopes];
     if (!items.length) return { queued: 0, dropped: 0 };
     for (const envelope of items) {
@@ -142,32 +201,38 @@ export function createQueue({
         throw new TypeError('queue: в очередь попадает только конверт по контракту §5');
       }
     }
-    const { tasks } = await readQueue();
-    for (const envelope of items) tasks.push({ type: 'envelope', envelope, tries: 0, nextAt: null });
 
-    const { kept, dropped } = applyCap(tasks, cap);
+    const mine = items.map((envelope) => ({
+      id: newTaskId(),
+      type: 'envelope',
+      envelope,
+      tries: 0,
+      nextAt: null,
+    }));
+
+    const { tasks } = await readQueue();
+    const { kept, dropped } = applyCap([...tasks, ...mine], cap);
     await writeQueue(kept);
     if (dropped) {
       const total = await store.get(KEYS.dropped, 0);
       await store.set(KEYS.dropped, (Number.isInteger(total) ? total : 0) + dropped);
     }
+
+    if (!(await isCollecting(store))) {
+      // Отзыв пришёл во время записи: снимаем то, что успели положить сами, — и
+      // ровно это, а не всю очередь (там уже лежит задача удаления, её трогать
+      // нельзя, это дело consent.js).
+      const lost = new Set(mine.map(taskKey));
+      const { tasks: fresh } = await readQueue();
+      await writeQueue(fresh.filter((task) => !lost.has(taskKey(task))));
+      return { queued: 0, dropped: 0, refused: 'no_consent' };
+    }
+
     return { queued: items.length, dropped };
   }
 
-  // Разбор ответа на задачу удаления. Ответ приёмника на revoke нам не нужен:
-  // важно только, принял он задачу или нет.
-  async function sendRevoke(task) {
-    // Соли не было вовсе (отзыв до первой отправки) — на сервере нет ни одной
-    // строки этого устройства, и отправлять нечего. Задачу снимаем локально.
-    if (typeof task.install_h !== 'string' || task.install_h === '') {
-      return { state: 'local' };
-    }
-    const result = await post('revoke', { install_h: task.install_h, at: task.at ?? null });
-    if (result.ok) return { state: 'sent' };
-    // Отличие от конвертов: неудачное удаление не выбрасывается никогда, даже
-    // если сервер ответил 400. Это обещание стереть данные, а не наблюдение;
-    // задача одна, места в очереди она не занимает.
-    return { state: 'failed', result };
+  function enqueue(envelopes) {
+    return withLock(() => runEnqueue(envelopes));
   }
 
   async function runFlush() {
@@ -189,24 +254,12 @@ export function createQueue({
 
     const nowDate = now();
     const nowMs = nowDate.getTime();
-    const remaining = tasks.slice();
-    // Записываем очередь обратно только если она изменилась: лишняя запись в
-    // storage.local — это лишний цикл записи на диск у телефона (Firefox Android).
-    // Мусор в хранилище — тоже изменение: его вычищает эта же запись.
-    let dirty = garbage > 0;
-    const drop = (task) => {
-      const index = remaining.indexOf(task);
-      if (index >= 0) {
-        remaining.splice(index, 1);
-        dirty = true;
-      }
-    };
-    const postpone = (task) => {
-      withRetry(task, nowMs);
-      dirty = true;
-    };
-
     const { revokes, envelopes } = splitByKind(tasks);
+
+    // Что сделать с очередью после сетевых запросов. Ключи, а не ссылки: к моменту
+    // ответа очередь перечитывается заново.
+    const remove = new Set();
+    const postpone = new Set();
     let sent = 0;
     let rejected = 0;
     let failed = 0;
@@ -215,51 +268,79 @@ export function createQueue({
 
     for (const task of revokes) {
       if (!isDue(task, nowMs)) {
-        revoke = revoke === 'none' ? 'due_later' : revoke;
+        if (revoke === 'none') revoke = 'due_later';
         continue;
       }
-      const outcome = await sendRevoke(task);
-      revoke = outcome.state;
-      if (outcome.state === 'sent' || outcome.state === 'local') drop(task);
-      else postpone(task);
+      // Соли не было вовсе (отзыв до первой отправки) — на сервере нет ни одной
+      // строки этого устройства, и отправлять нечего. Задачу снимаем локально.
+      if (typeof task.install_h !== 'string' || task.install_h === '') {
+        remove.add(taskKey(task));
+        revoke = 'local';
+        continue;
+      }
+      const result = await post('revoke', { install_h: task.install_h, at: task.at ?? null });
+      if (result.ok) {
+        remove.add(taskKey(task));
+        revoke = 'sent';
+        continue;
+      }
+      // Отличие от конвертов: неудачное удаление не выбрасывается никогда, даже
+      // если приёмник ответил 400. Это обещание стереть данные, а не наблюдение;
+      // задача одна, места в очереди она не занимает.
+      postpone.add(taskKey(task));
+      revoke = 'failed';
     }
 
     // Гейт согласия. Конверт без согласия не уходит никогда — даже если он уже
     // лежит в очереди: обещание «без согласия данные не собираются и не уходят»
     // держится не тем, что очередь пуста, а тем, что здесь стоит проверка.
-    // Снимать задачи отсюда нельзя: это дело согласия (`consent.js`), иначе после
-    // отзыва в очереди не осталось бы того, что должно остаться.
+    // Снимать задачи отсюда нельзя: это дело согласия (`consent.js`).
     if (envelopes.length) {
-      if (!(await isCollecting(store))) {
-        // Согласия нет — конверты не уходят и остаются на месте: снимать их
-        // отсюда нельзя, это дело согласия (`consent.js`).
-        held = envelopes.length;
-      } else {
-        const due = envelopes.filter((task) => isDue(task, nowMs));
-        const batch = due.slice(0, batchSize);
+      if (await isCollecting(store)) {
+        const batch = envelopes.filter((task) => isDue(task, nowMs)).slice(0, batchSize);
         if (batch.length) {
           const result = await post('envelopes', {
             v: ENVELOPE_VERSION,
             envelopes: batch.map((task) => task.envelope),
           });
           if (result.ok) {
-            for (const task of batch) drop(task);
+            for (const task of batch) remove.add(taskKey(task));
             sent = batch.length;
           } else if (result.permanent) {
-            // Приёмник отверг сам конверт (400): повторять бессмысленно, и
-            // оставлять такое в очереди значит копить то, что не примут никогда.
-            for (const task of batch) drop(task);
+            // Приёмник отверг сам конверт: повторять бессмысленно, и оставлять
+            // такое в очереди значит копить то, что не примут никогда.
+            for (const task of batch) remove.add(taskKey(task));
             rejected = batch.length;
             log('[fairprice] приёмник отверг пачку:', result.status);
           } else {
-            for (const task of batch) postpone(task);
+            for (const task of batch) postpone.add(taskKey(task));
             failed = batch.length;
           }
         }
+      } else {
+        // Согласия нет — конверты не уходят и остаются на месте.
+        held = envelopes.length;
       }
     }
 
-    if (dirty) await writeQueue(remaining);
+    let pending = 0;
+    await withLock(async () => {
+      // Перечитываем очередь: за время запроса в неё могли добавиться конверты, а
+      // отзыв согласия — заменить её целиком. Пишем не свой старый снимок, а
+      // результат применения к свежему.
+      const { tasks: fresh } = await readQueue();
+      const rest = fresh.filter((task) => !remove.has(taskKey(task)));
+      const stamps = now();
+      for (const task of rest) {
+        const key = taskKey(task);
+        if (!postpone.has(key)) continue;
+        const tries = (Number.isInteger(task.tries) ? task.tries : 0) + 1;
+        task.tries = tries;
+        task.nextAt = isoLocal(new Date(stamps.getTime() + retryDelayMin(tries) * 60000));
+      }
+      await writeQueue(rest);
+      pending = rest.length;
+    });
 
     const dropped = await store.get(KEYS.dropped, 0);
     log('[fairprice] отправка:', 'sent', sent, 'rejected', rejected, 'failed', failed, 'revoke', revoke);
@@ -270,14 +351,14 @@ export function createQueue({
       failed,
       revoke,
       held,
-      pending: remaining.length,
+      pending,
       dropped: Number.isInteger(dropped) ? dropped : 0,
       garbage,
     };
   }
 
-  // Замок: пока одна отправка идёт, вторая ждёт её результата, а не начинает
-  // свою. Иначе два будильника подряд отправили бы одну пачку дважды.
+  // Замок: пока одна отправка идёт, вторая ждёт её результата, а не начинает свою.
+  // Иначе два будильника подряд отправили бы одну пачку дважды.
   function flush() {
     if (inFlight) return inFlight;
     inFlight = runFlush().finally(() => {

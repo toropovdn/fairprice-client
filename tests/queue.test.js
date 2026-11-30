@@ -5,7 +5,7 @@ import { createStore, KEYS } from '../src/lib/storage.js';
 import { grant } from '../src/lib/consent.js';
 import { applyCap, createQueue } from '../src/lib/queue.js';
 import { buildEnvelope } from '../src/lib/envelope.js';
-import { RETRY_MINUTES, receiverUrl, retryDelayMin } from '../src/lib/config.js';
+import { RETRY_MINUTES, receiverUrl, retryDelayMin, BATCH_SIZE, QUEUE_CAP } from '../src/lib/config.js';
 
 const SKU = '55ed76e6da8941c0bab1218787e45877000200010001';
 const TS = '2026-11-30T21:00:03+03:00';
@@ -134,6 +134,33 @@ test('пачка не длиннее 50: остальное уходит сле�
   assert.equal((await queue.pending()).total, 0);
 });
 
+// Значения по умолчанию проверяются отдельно: тест выше подставляет размер пачки
+// сам и пережил бы любую ошибку в константе (замечание ревью 30.11.2026).
+test('по умолчанию: пачка 50, потолок очереди 1000', async () => {
+  assert.equal(BATCH_SIZE, 50);
+  assert.equal(QUEUE_CAP, 1000);
+
+  const { queue, server } = await setup();
+  const many = Array.from({ length: 51 }, (_, i) => envelope({ sku: `sku${String(i).padStart(6, '0')}` }));
+  await queue.enqueue(many);
+  assert.equal((await queue.flush()).sent, 50);
+  assert.equal((await queue.pending()).total, 1);
+  assert.equal(envelopeTasks(server.state.calls[0].body).length, 50);
+});
+
+// Хранилище браузера — не транзакционная база: без замка два параллельных
+// «прочитал — изменил — записал» теряют одну из записей.
+test('две одновременные записи в очередь не теряют конверты', async () => {
+  const { queue, store } = await setup();
+  const a = envelope();
+  const b = envelope({ sku: 'sku-2' });
+
+  await Promise.all([queue.enqueue([a]), queue.enqueue([b])]);
+  const left = await store.get(KEYS.queue, []);
+  assert.equal(left.length, 2);
+  assert.deepEqual(left.map((t) => t.envelope.sku).sort(), ['sku-2', SKU].sort());
+});
+
 // Критерий шага 6 (§8): сервер молчит час — наблюдения не теряются.
 test('сервер выключен на час — ничего не потеряно', async () => {
   const { queue, server, advance, store } = await setup();
@@ -152,6 +179,13 @@ test('сервер выключен на час — ничего не потер
   const sent = await queue.flush();
   assert.equal(sent.sent, 3);
   assert.equal(sent.pending, 0);
+  // Ушли именно те конверты, что лежали в очереди, и ни один не потерялся и не
+  // продублировался: проверяется содержимое, а не только количество (замечание
+  // ревью 30.11.2026).
+  assert.deepEqual(
+    envelopeTasks(server.state.calls[1].body).map((e) => [e.sku, e.price_minor.mine]),
+    [['sku-2', 13000], ['sku-3', 13000], [SKU, 13000]].sort((a, b) => a[0].localeCompare(b[0])),
+  );
 });
 
 test('расписание ретраев: 1м/5м/15м/1ч/6ч, дальше интервал не растёт', async () => {
@@ -175,6 +209,12 @@ test('расписание ретраев: 1м/5м/15м/1ч/6ч, дальше и
     // Пауза отсчитывается от момента попытки, а не от начала наблюдения.
     const waitMin = (Date.parse(task.nextAt) - Date.parse(TS) - elapsedMin * 60000) / 60000;
     assert.equal(waitMin, retryDelayMin(tries), `пауза после ${tries}-й неудачи`);
+    // До назначенного срока повторной отправки нет: проверяется не только
+    // записанное время, но и то, что оно соблюдается (замечание ревью 30.11.2026).
+    const calls = server.state.calls.length;
+    const early = await queue.flush();
+    assert.equal(early.sent, 0, 'раньше срока не отправляем');
+    assert.equal(server.state.calls.length, calls, 'и запроса не делаем');
     advance(retryDelayMin(tries));
     elapsedMin += retryDelayMin(tries);
   }
@@ -189,12 +229,30 @@ test('сервер ответил 400: пачка снимается с очер
   assert.equal(result.sent, 0);
   assert.equal(result.rejected, 2);
   assert.equal((await store.get(KEYS.queue, [])).length, 0, 'то, что не примут, не копится');
-  // 429 — не «навсегда»: лимит частоты проходит, и попытку надо повторить.
-  server.state.status = 429;
-  await queue.enqueue([envelope()]);
-  const limited = await queue.flush();
-  assert.equal(limited.failed, 1);
-  assert.equal(limited.pending, 1);
+});
+
+// 408 «не успел», 425 «слишком рано» и 429 «слишком часто» — это просьбы подождать,
+// а не «конверт плохой»: пачка из-за них не выбрасывается (замечание ревью 30.11.2026).
+test('408, 425, 429 — повтор, остальные 4xx — окончательный отказ', async () => {
+  for (const status of [408, 425, 429]) {
+    const { queue, server, store } = await setup();
+    await queue.enqueue([envelope()]);
+    server.state.status = status;
+
+    const result = await queue.flush();
+    assert.equal(result.failed, 1, `${status}: должна быть повторная попытка`);
+    assert.equal(result.rejected, 0, `${status}: пачка не выбрасывается`);
+    assert.equal((await store.get(KEYS.queue, [])).length, 1, `${status}: остаётся в очереди`);
+  }
+  for (const status of [400, 401, 403, 404, 413, 422]) {
+    const { queue, server, store } = await setup();
+    await queue.enqueue([envelope()]);
+    server.state.status = status;
+
+    const result = await queue.flush();
+    assert.equal(result.rejected, 1, `${status}: повторять бессмысленно`);
+    assert.equal((await store.get(KEYS.queue, [])).length, 0, `${status}: снимается с очереди`);
+  }
 });
 
 test('5xx — это «попробуем позже», а не «конверт плохой»', async () => {
@@ -361,4 +419,82 @@ test('сутки наблюдений уезжают в течение суто�
   advance(6 * 60);
   server.state.up = true;
   assert.equal((await queue.flush()).sent, 12);
+});
+
+// Отправка идёт вне замка (иначе медленный HTTP задерживал бы запись наблюдений).
+// Плата за это — то, что за время запроса очередь могла измениться, и запись старого
+// снимка вернула бы удалённое или стёрла добавленное. Здесь проверяются оба случая
+// (замечания ревью 30.11.2026).
+function gatedFetch(server) {
+  const state = { atPost: false, release: null };
+  const gate = new Promise((resolve) => {
+    state.release = resolve;
+  });
+  const fetch = async (url, init) => {
+    state.atPost = true;
+    await gate;
+    return server.fetch(url, init);
+  };
+  return { state, fetch };
+}
+
+async function waitForPost(state) {
+  for (let i = 0; i < 100 && !state.atPost; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  if (!state.atPost) throw new Error('отправка не дошла до запроса');
+}
+
+test('конверты, добавленные во время отправки, не теряются', async () => {
+  const { store, server } = await setup();
+  const { state, fetch } = gatedFetch(server);
+  const queue = createQueue({ store, fetch, now: () => new Date(Date.parse(TS)) });
+
+  await queue.enqueue([envelope()]);
+  const flushing = queue.flush();
+  await waitForPost(state);
+  await queue.enqueue([envelope({ sku: 'sku-late' })]);
+  state.release();
+
+  const result = await flushing;
+  assert.equal(result.sent, 1, 'ушёл только тот конверт, который был в пачке');
+  const left = await store.get(KEYS.queue, []);
+  assert.equal(left.length, 1, 'добавленный во время запроса конверт остался');
+  assert.equal(left[0].envelope.sku, 'sku-late');
+});
+
+test('отзыв во время отправки не воскрешает конверты', async () => {
+  const { store, server } = await setup();
+  const { state, fetch } = gatedFetch(server);
+  const queue = createQueue({ store, fetch, now: () => new Date(Date.parse(TS)) });
+
+  await queue.enqueue([envelope()]);
+  const flushing = queue.flush();
+  await waitForPost(state);
+  // Так очередь выглядит после отзыва: consent.js делает clearAll и оставляет одну
+  // задачу удаления. Наша запись по старому снимку вернула бы конверт обратно.
+  await store.set(KEYS.queue, [{ type: 'revoke', install_h: 'fedcba9876543210', at: TS }]);
+  state.release();
+  await flushing;
+
+  assert.deepEqual(await store.get(KEYS.queue, []), [
+    { type: 'revoke', install_h: 'fedcba9876543210', at: TS },
+  ]);
+});
+
+// Отзыв, пришедший ровно в момент записи конвертов, не должен оставить их в очереди:
+// согласие проверяется не только до записи, но и после неё (замечание ревью 30.11.2026).
+test('enqueue при снятом согласии ничего не кладёт в очередь', async () => {
+  const { queue, store } = await setup();
+  await store.set(KEYS.consent, { v: 1, state: 'denied', at: TS });
+
+  assert.deepEqual(await queue.enqueue([envelope()]), { queued: 0, dropped: 0, refused: 'no_consent' });
+  assert.equal((await store.get(KEYS.queue, []))?.length ?? 0, 0);
+
+  // И задача удаления, которую согласие положило само, остаётся на месте.
+  await store.set(KEYS.queue, [{ type: 'revoke', install_h: 'fedcba9876543210', at: TS }]);
+  await queue.enqueue([envelope()]);
+  assert.deepEqual(await store.get(KEYS.queue, []), [
+    { type: 'revoke', install_h: 'fedcba9876543210', at: TS },
+  ]);
 });

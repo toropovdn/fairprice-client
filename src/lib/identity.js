@@ -113,8 +113,16 @@ export async function dayNumber(store, now) {
   const savedMs = typeof saved === 'string' ? Date.parse(saved) : NaN;
   if (Number.isNaN(savedMs)) {
     await store.set(KEYS.dayStart, isoLocal(now));
+    await store.set(KEYS.dayN, 1);
     return 1;
   }
   const days = Math.floor((now.getTime() - savedMs) / DAY_MS) + 1;
-  return days >= 1 ? days : 1;
+  // Номер дня не уменьшается. Одного ограничения «не меньше единицы» мало: при
+  // откате часов на вторые сутки расчёт дал бы 2 после уже выданной тройки, и
+  // сервер решил бы, что наблюдение сделано в другой день (замечание ревью
+  // 30.11.2026). Поэтому помним последнее выданное значение и не опускаемся ниже.
+  const last = await store.get(KEYS.dayN, null);
+  const value = Math.max(Number.isInteger(last) ? last : 1, days, 1);
+  if (value !== last) await store.set(KEYS.dayN, value);
+  return value;
 }
