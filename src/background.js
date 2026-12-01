@@ -16,7 +16,7 @@
 // тот же ключ, наоборот, группирует наблюдения разных людей — и именно поэтому
 // один человек даёт один голос в час, а не двести.
 
-import { createStore, browserArea, KEYS } from './lib/storage.js';
+import { createStore, browserArea, KEYS, STORAGE_PREFIX } from './lib/storage.js';
 import { isCollecting, readStatus } from './lib/consent.js';
 import { isoLocal, hourFromTs, observationKey } from './lib/time.js';
 import { UNITS } from './lib/product.js';
@@ -331,7 +331,7 @@ export function createHandler({ store, log = () => {}, now = () => new Date(), q
 
 // Подключение к браузеру. Очередь и будильник — часть шага 6; и то, и другое
 // необязательно, чтобы тесты могли собрать обработчик без браузера целиком.
-export function register(runtime, { store = createStore(browserArea()), log, queue = null, alarms = null } = {}) {
+export function register(runtime, { store = createStore(browserArea()), log, queue = null, alarms = null, storage = null } = {}) {
   const logger = log ?? ((...args) => console.debug(...args));
   const handle = createHandler({ store, log: logger, queue });
   runtime.onMessage.addListener((message, _sender, sendResponse) => {
@@ -368,6 +368,26 @@ export function register(runtime, { store = createStore(browserArea()), log, que
       if (!alarm || alarm.name === ALARM_FLUSH) flushQuietly();
     });
   }
+
+  // Отзыв согласия отправляем сразу, а не будильником (реш. 1.a от 18:43). Кнопка
+  // «отозвать» живёт на странице настроек и кладёт задачу в очередь сама — service worker
+  // об этом не знает, а будильник просыпается раз в 15 минут. Получалось, что человеку
+  // обещано «данные удалены», а на сервере они лежали ещё четверть часа: обещание,
+  // отложенное на 15 минут, — это не выполненное обещание. Поэтому здесь подписка на
+  // изменение очереди: появилась задача удаления — отправляем немедленно. Событие
+  // хранилища поднимает service worker, даже если он успел заснуть, поэтому кнопка
+  // работает и в только что открытом браузере.
+  if (storage && typeof storage.onChanged?.addListener === 'function') {
+    const queueKey = `${STORAGE_PREFIX}${KEYS.queue}`;
+    storage.onChanged.addListener((changes, areaName) => {
+      if (areaName && areaName !== 'local') return;
+      const change = changes ? changes[queueKey] : null;
+      const tasks = change?.newValue;
+      if (!Array.isArray(tasks)) return;
+      if (!tasks.some((task) => task && task.type === 'revoke')) return;
+      flushQuietly();
+    });
+  }
   runtime.onStartup?.addListener(() => {
     ensureAlarm();
     flushQuietly();
@@ -388,5 +408,5 @@ if (api?.runtime) {
   // fetch передаём обёрткой, а не ссылкой: вызов `fetch` без получателя в браузере
   // бросает «Illegal invocation».
   const queue = createQueue({ store, fetch: (...args) => globalThis.fetch(...args), log: logger });
-  register(api.runtime, { store, log: logger, queue, alarms: api.alarms ?? null });
+  register(api.runtime, { store, log: logger, queue, alarms: api.alarms ?? null, storage: api.storage ?? null });
 }

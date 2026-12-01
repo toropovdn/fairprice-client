@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createStore, KEYS } from '../src/lib/storage.js';
+import { createStore, KEYS, STORAGE_PREFIX } from '../src/lib/storage.js';
 import { grant, deny, revoke } from '../src/lib/consent.js';
 import { createHandler, envelopeFromObservation, MESSAGE_PRODUCTS, MESSAGE_STATE, register } from '../src/background.js';
 import { isoLocal, hourFromTs } from '../src/lib/time.js';
@@ -539,4 +539,92 @@ test('register ставит будильник отправки и слушае�
   onAlarm({ name: 'чужой-будильник' });
   await tick();
   assert.equal(flushed.length, 1, 'чужой будильник отправку не запускает');
+});
+
+// Отзыв согласия и очередь: обещание «данные удалены» не имеет права ждать будильника.
+//
+// Дефект, найденный стендом 01.12.2026: кнопка «отозвать» кладёт задачу в очередь, а
+// очередь отправляется будильником раз в 15 минут. Человеку при этом показано «удалено N
+// наблюдений», а на сервере строки лежат ещё четверть часа. Тесты ниже проверяют, что
+// появление задачи удаления поднимает отправку сразу и что чужое изменение хранилища её
+// не поднимает (иначе service worker просыпался бы на каждую запись наблюдений).
+
+function registerWithStorage({ flushed }) {
+  let onStorageChange = null;
+  const runtime = {
+    onMessage: { addListener: () => {} },
+    onStartup: { addListener: () => {} },
+    onInstalled: { addListener: () => {} },
+  };
+  const storage = {
+    onChanged: {
+      addListener: (fn) => {
+        onStorageChange = fn;
+      },
+    },
+  };
+  const queue = {
+    async enqueue() {},
+    async flush() {
+      flushed.push(1);
+      return { ok: true, sent: 0 };
+    },
+  };
+  return { runtime, storage, queue, listener: () => onStorageChange };
+}
+
+test('отзыв: реальная задача удаления поднимает отправку сразу, а не по будильнику', async () => {
+  const area = fakeArea();
+  const store = createStore(area);
+  await grant(store, new Date().toISOString());
+  await store.set(KEYS.installH, 'b'.repeat(16));
+
+  const flushed = [];
+  const { runtime, storage, queue, listener } = registerWithStorage({ flushed });
+  register(runtime, { store, queue, alarms: null, storage, log: () => {} });
+  const onStorageChange = listener();
+  assert.equal(typeof onStorageChange, 'function', 'service worker не подписан на изменения хранилища');
+
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  // Так это выглядит для браузера: старая очередь и новая, после нажатия кнопки.
+  const before = (await area.get(`${STORAGE_PREFIX}${KEYS.queue}`) ?? {})[`${STORAGE_PREFIX}${KEYS.queue}`] ?? null;
+  await revoke(store, new Date().toISOString());
+  const after = (await area.get(`${STORAGE_PREFIX}${KEYS.queue}`))[`${STORAGE_PREFIX}${KEYS.queue}`];
+  assert.equal(after[0].type, 'revoke', 'отзыв обязан оставить в очереди задачу удаления');
+
+  onStorageChange({ [`${STORAGE_PREFIX}${KEYS.queue}`]: { oldValue: before, newValue: after } }, 'local');
+  await tick();
+  assert.equal(flushed.length, 1, 'появление задачи удаления обязано поднять отправку сразу');
+
+  // Запись наблюдений отправку отсюда не поднимает: её поднимает сама запись пачки, иначе
+  // service worker просыпался бы на каждое движение по странице.
+  onStorageChange({ [`${STORAGE_PREFIX}${KEYS.observations}`]: { newValue: { 'lavka:x@ucf3x0': {} } } }, 'local');
+  await tick();
+  assert.equal(flushed.length, 1);
+
+  // Чужая область хранения (например, sync) не наша забота.
+  onStorageChange({ [`${STORAGE_PREFIX}${KEYS.queue}`]: { newValue: after } }, 'sync');
+  await tick();
+  assert.equal(flushed.length, 1);
+
+  // Очередь без задачи удаления — не повод просыпаться.
+  onStorageChange({ [`${STORAGE_PREFIX}${KEYS.queue}`]: { newValue: [{ type: 'envelope', envelope: {} }] } }, 'local');
+  await tick();
+  assert.equal(flushed.length, 1);
+});
+
+test('отзыв: без задачи удаления отправка не поднимается, даже если очередь изменилась', async () => {
+  const area = fakeArea();
+  const store = createStore(area);
+  const flushed = [];
+  const { runtime, storage, queue, listener } = registerWithStorage({ flushed });
+  register(runtime, { store, queue, alarms: null, storage, log: () => {} });
+  const onStorageChange = listener();
+
+  for (const newValue of [null, 'не массив', [], [{ type: 'envelope' }], [undefined]]) {
+    onStorageChange({ [`${STORAGE_PREFIX}${KEYS.queue}`]: { newValue } }, 'local');
+  }
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(flushed.length, 0);
 });

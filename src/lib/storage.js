@@ -7,6 +7,10 @@
 
 const NS = 'fp:';
 
+// Префикс нужен снаружи: по нему service worker узнаёт в изменениях хранилища свой
+// ключ очереди (см. подписку на отзыв в background.js).
+export const STORAGE_PREFIX = NS;
+
 export const KEYS = Object.freeze({
   consent: 'consent',
   address: 'address',

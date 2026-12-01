@@ -87,7 +87,7 @@ PNG, а `manifest.firefox.json` — `src/icons/icon.svg` на все разме�
 ```sh
 export PATH="$HOME/bin:$PATH"      # node и git стоят в домашний префикс: root на машине нет
 node --version                     # нужен 22+
-node --test                        # 249 тестов
+node --test                        # 251 тест
 ```
 
 Тесты проверяют только чистое — зону, согласие, разбор меры, очередь и приём пачек, манифесты,
