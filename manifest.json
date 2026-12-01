@@ -11,7 +11,7 @@
   },
   "permissions": ["storage", "alarms"],
   "minimum_chrome_version": "121",
-  "host_permissions": ["https://lavka.yandex.ru/*", "https://fairprice.invalid/*"],
+  "host_permissions": ["https://lavka.yandex.ru/*", "https://api.myalt.ru/*"],
   "background": {
     "service_worker": "src/background.js",
     "type": "module"

@@ -10,7 +10,7 @@
     "128": "src/icons/icon.svg"
   },
   "permissions": ["storage", "alarms"],
-  "host_permissions": ["https://lavka.yandex.ru/*", "https://fairprice.invalid/*"],
+  "host_permissions": ["https://lavka.yandex.ru/*", "https://api.myalt.ru/*"],
   "background": {
     "scripts": ["src/background.js"],
     "type": "module"
