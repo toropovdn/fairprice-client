@@ -136,6 +136,17 @@
     if (groups.merge(zone, parsed?.products)) schedule();
   });
 
+  // «Слушатель на месте» — сигнал мосту (bridge.js). Он стартует на document_start,
+  // то есть раньше нас, и до этого сигнала держит перехваченное в очереди. Без сигнала
+  // всё, что площадка успела ответить до document_idle, пропадало молча.
+  // Строка обязана совпадать с READY в src/content/bridge.js.
+  const READY_MARK = 'fp:listening';
+  try {
+    window.postMessage({ __fp: READY_MARK }, location.origin);
+  } catch {
+    /* молча: без сигнала накопленное у моста останется лежать до потолка очереди */
+  }
+
   // Серверное состояние могло приехать вместе с документом — читаем сразу.
   readState();
   schedule();

@@ -23,6 +23,59 @@
 
   const MAX_BODY = 2 * 1024 * 1024;
   const MARK = 'fp:capture';
+  // Сигнал «изолированный мир слушает». Приходит от loader.js тем же postMessage,
+  // как только он подписался на сообщения.
+  const READY = 'fp:listening';
+  // Сколько сообщений держим до этого сигнала. Три маршрута и переходы — это единицы;
+  // пятьдесят — запас, а не рабочий режим, и потолок нужен только чтобы очередь не росла
+  // бесконечно, если слушателя не будет вовсе (чужой магазин без адаптера).
+  const MAX_PENDING = 50;
+
+  // ── Очередь до первого слушателя ──────────────────────────────────────────
+  // Этот скрипт стартует на document_start, а content script площадки (loader.js) —
+  // на document_idle, то есть заметно позже. Всё, что мы переслали в этот промежуток,
+  // раньше пропадало молча: ни ошибки, ни счётчика (замер 01.12.2026: мгновенные
+  // ответы — расширение записало 3 товара из 5). Поэтому до сигнала «слушаю»
+  // сообщения лежат в небольшой очереди и уходят пачкой, а после сигнала — сразу.
+  let ready = false;
+  const pending = [];
+  let dropped = 0;
+
+  function deliver(message) {
+    try {
+      window.postMessage(message, location.origin);
+    } catch {
+      /* молча: сбой пересылки не должен ломать страницу */
+    }
+  }
+
+  function send(message) {
+    if (ready) {
+      deliver(message);
+      return;
+    }
+    if (pending.length >= MAX_PENDING) {
+      // Выбрасываем самое старое: страница шлёт волнами, и свежие цены важнее давних.
+      pending.shift();
+      dropped += 1;
+      // Счётчик — странице, а не в консоль: console в главном мире видит и площадка,
+      // а проверка стенда читает именно это значение.
+      window.__fpDropped = dropped;
+    }
+    pending.push(message);
+  }
+
+  // Слушаем ровно один сигнал. Чужие сообщения игнорируем: страница тоже говорит
+  // через postMessage, и принимать её слова за команду нельзя.
+  window.addEventListener('message', (event) => {
+    if (event.source !== window) return;
+    if (event.origin && event.origin !== location.origin) return;
+    const data = event.data;
+    if (!data || data.__fp !== READY || ready) return;
+    ready = true;
+    // Слушатель уже подписан (он и прислал сигнал): отдаём накопленное по порядку.
+    for (const message of pending.splice(0)) deliver(message);
+  });
 
   // Адреса площадки. Тот же список — в src/adapters/lavka.js (CAPTURED).
   const ROUTES = [
@@ -87,11 +140,7 @@
       return;
     }
     if (!body || typeof body !== 'object') return;
-    try {
-      window.postMessage({ __fp: MARK, kind, position, body }, location.origin);
-    } catch {
-      /* молча: сбой пересылки не должен ломать страницу */
-    }
+    send({ __fp: MARK, kind, position, body });
   }
 
   // ── fetch ──────────────────────────────────────────────────────────────────
@@ -172,11 +221,7 @@
   // На SPA-переходе серверного состояния в DOM не появляется, поэтому сообщаем
   // изолированному миру, что адрес сменился: он перечитает то, что сможет.
   function announceNavigation() {
-    try {
-      window.postMessage({ __fp: MARK, kind: 'nav', position: null, body: null }, location.origin);
-    } catch {
-      /* молча */
-    }
+    send({ __fp: MARK, kind: 'nav', position: null, body: null });
   }
 
   for (const name of ['pushState', 'replaceState']) {

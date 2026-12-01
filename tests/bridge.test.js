@@ -52,10 +52,11 @@ function fakeResponse(body) {
 }
 
 // Заглушки браузера: ровно то, к чему обращается bridge.js.
-function runBridge({ href = PAGE, respond = () => fakeResponse('{"ok":true}') } = {}) {
+function runBridge({ href = PAGE, respond = () => fakeResponse('{"ok":true}'), listening = true } = {}) {
   const url = new URL(href);
   const posted = [];
   const seen = [];
+  const listeners = {};
 
   class FakeXhr {
     constructor() {
@@ -83,7 +84,9 @@ function runBridge({ href = PAGE, respond = () => fakeResponse('{"ok":true}') } 
       return respond(target);
     },
     postMessage: (message) => posted.push(message),
-    addEventListener: () => {},
+    addEventListener: (name, fn) => {
+      (listeners[name] ??= []).push(fn);
+    },
   };
   window.XMLHttpRequest = FakeXhr;
 
@@ -99,7 +102,18 @@ function runBridge({ href = PAGE, respond = () => fakeResponse('{"ok":true}') } 
   });
   vm.runInContext(SOURCE, context, { filename: 'bridge.js' });
 
-  return { window, posted, seen, history };
+  // Стенд моста повторяет настоящий порядок: изолированный мир поднимается позже и,
+  // подписавшись, шлёт сигнал «слушаю». По умолчанию считаем, что слушатель уже есть
+  // (так ведёт себя браузер к моменту первых ответов площадки); тесты про очередь
+  // зовут с listening: false и шлют сигнал сами.
+  const listening_ = (data, extra = {}) => {
+    for (const fn of listeners.message ?? []) {
+      fn({ source: window, origin: url.origin, data, ...extra });
+    }
+  };
+  if (listening) listening_({ __fp: 'fp:listening' });
+
+  return { window, posted, seen, history, ready: listening_, listeners };
 }
 
 // Объекты из контекста `vm` принадлежат другому миру: у них свои прототипы, и
@@ -201,4 +215,69 @@ test('переход внутри приложения: изолированны
     [{ __fp: 'fp:capture', kind: 'nav', position: null, body: null }],
     'на переходе уходит только сигнал: перечитать страницу, без координат и тел',
   );
+});
+
+// ── Очередь до первого слушателя (реш. 3.b от 01.12.2026) ──────────────────────────────
+// Мост стартует на document_start, изолированный мир — на document_idle. Ответ площадки,
+// пришедший в этот промежуток, раньше пропадал молча: замер стенда показывал 3 товара из 5.
+// Тесты ниже держат обе стороны договора: накопленное не теряется и не отдаётся дважды.
+
+test('очередь: ответы до сигнала «слушаю» не теряются, а уходят пачкой после него', async () => {
+  const product = JSON.stringify({ product: { id: '55ed', currentPrice: 130 } });
+  const { window, posted, ready, history } = runBridge({ listening: false, respond: () => fakeResponse(product) });
+
+  await window.fetch(PRODUCT_PATH, { method: 'POST', body: pageRequestBody() });
+  history.pushState({}, '', '/lavka/product/55ed');
+  assert.deepEqual(posted, [], 'до сигнала наружу не уходит ничего: слушателя ещё нет');
+
+  ready({ __fp: 'fp:listening' });
+
+  const kinds = posted.map((message) => message.kind);
+  assert.deepEqual(kinds, ['product', 'nav'], 'накопленное обязано доехать и в том же порядке');
+  assert.equal(posted[0].body.product.currentPrice, 130, 'тело ответа — тоже: иначе цены не будет');
+  assertNoPrivate({ posted }, 'отложенная пересылка');
+});
+
+test('очередь: после сигнала сообщения уходят сразу и повторно не отдаются', async () => {
+  const { window, posted, ready } = runBridge({
+    listening: false,
+    respond: () => fakeResponse('{"product":{"id":"55ed"}}'),
+  });
+
+  await window.fetch(PRODUCT_PATH, { method: 'POST', body: pageRequestBody() });
+  ready({ __fp: 'fp:listening' });
+  assert.equal(posted.length, 1, 'накопленное ушло один раз');
+
+  await window.fetch(SERVICE_PATH, { method: 'POST', body: pageRequestBody() });
+  assert.equal(posted.length, 2, 'после сигнала пересылка идёт сразу');
+
+  ready({ __fp: 'fp:listening' });
+  assert.equal(posted.length, 2, 'повторный сигнал не должен отдавать одно и то же дважды');
+});
+
+test('очередь: чужое сообщение за сигнал не принимается', async () => {
+  const { window, posted, listeners } = runBridge({ listening: false, respond: () => fakeResponse('{"ok":true}') });
+
+  await window.fetch(PRODUCT_PATH, { method: 'POST', body: pageRequestBody() });
+
+  // Так выглядит попытка страницы (или другого расширения) разбудить нас раньше времени:
+  // подтверждаем, что сигнал обязан быть от своего окна и с известной меткой.
+  for (const fn of listeners.message) {
+    fn({ source: {}, origin: 'https://lavka.yandex.ru', data: { __fp: 'fp:listening' } });
+    fn({ source: window, origin: 'https://evil.example', data: { __fp: 'fp:listening' } });
+    fn({ source: window, origin: 'https://lavka.yandex.ru', data: { __fp: 'fp:capture' } });
+    fn({ source: window, origin: 'https://lavka.yandex.ru', data: null });
+  }
+  assert.deepEqual(posted, [], 'чужие сообщения не открывают очередь');
+});
+
+test('очередь: без слушателя она не растёт бесконечно, а считает выброшенное', async () => {
+  const { window, posted } = runBridge({ listening: false, respond: () => fakeResponse('{"ok":true}') });
+
+  for (let i = 0; i < 60; i += 1) {
+    await window.fetch(PRODUCT_PATH, { method: 'POST', body: pageRequestBody() });
+  }
+
+  assert.deepEqual(posted, [], 'наружу по-прежнему ничего: слушателя нет');
+  assert.equal(window.__fpDropped, 10, 'за потолком очереди (50) выброшенное обязано быть посчитано');
 });
