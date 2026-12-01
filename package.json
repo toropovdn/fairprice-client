@@ -1,11 +1,13 @@
 {
   "name": "fairprice-client",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "private": true,
   "type": "module",
   "description": "Расширение fairprice: локальное сравнение цены своей сессии с каталожной ценой.",
   "scripts": {
-    "build:firefox": "node tools/make-firefox.mjs",
+    "build": "node tools/make-package.mjs",
+    "build:firefox": "node tools/make-package.mjs firefox",
+    "build:chrome": "node tools/make-package.mjs chrome",
     "test": "node --test"
   }
 }
