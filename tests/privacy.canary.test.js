@@ -14,6 +14,7 @@ import assert from 'node:assert/strict';
 
 import { createStore } from '../src/lib/storage.js';
 import { grant } from '../src/lib/consent.js';
+import { createHandler, MESSAGE_PRODUCTS, MESSAGE_STATE } from '../src/background.js';
 import { createQueue } from '../src/lib/queue.js';
 import { receiverUrl } from '../src/lib/config.js';
 import { ENVELOPE_FIELDS } from '../src/lib/envelope.js';
@@ -75,6 +76,7 @@ const STATE = {
 };
 
 const TS = '2026-12-01T21:00:03+03:00';
+const NOW = new Date(2026, 11, 1, 21, 0, 3);
 const HOUR = '2026-12-01T21';
 
 function fakeArea(initial = {}) {
@@ -206,4 +208,88 @@ test('перехваченный ответ отдаёт дальше тольк
   assert.deepEqual(Object.keys(out).sort(), ['products', 'zone'], 'в разборе появилось новое поле');
   assert.ok(out.zone, 'зона должна собираться из перехваченного ответа');
   assertNoCanary(JSON.stringify(out), 'разобранный перехваченный ответ');
+});
+
+// Тело ответа страницы адрес содержит: магазин кладёт туда адрес доставки рядом с товарами.
+// Значит самое опасное место — не сборка конверта, а момент, когда перехваченное тело
+// доезжает до фона. Проверяем границу целиком: сообщение с телом, продукт с лишними полями
+// и зона из канареечных координат — и после этого ни в хранилище, ни в очереди, ни в ответе
+// попапу канареечного адреса быть не должно.
+test('перехваченное тело с адресом доезжает до фона: адрес не оседает ни в хранилище, ни в запросе', async () => {
+  const area = fakeArea();
+  const store = createStore(area);
+  await grant(store, '2026-12-01T21:00:00+03:00');
+
+  const calls = [];
+  const queue = createQueue({
+    store,
+    fetch: async (url, init) => {
+      calls.push({ url, init });
+      return { ok: true, status: 200 };
+    },
+  });
+  const handle = createHandler({ store, now: () => NOW, queue });
+
+  const zone = zoneFromState(STATE, SHOP_ID);
+  const reply = await handle({
+    type: MESSAGE_PRODUCTS,
+    shop: SHOP_ID,
+    zone,
+    // Продукт как его отдаёт адаптер, но с лишними полями со страницы: название, адрес, телефон.
+    products: [
+      {
+        shop: SHOP_ID,
+        sku: EGG.id,
+        priceMinor: 13000,
+        baseMinor: 14500,
+        unit: 'шт.',
+        amountValue: 10,
+        flags: ['discount:targeted_promo'],
+        longTitle: 'Яйцо куриное СО «Из Лавки»',
+        currentAddress: { name: ADDRESS, phone: PHONE, geoPoint: { lat: LAT, lon: LON } },
+      },
+    ],
+    // Тело ответа, из которого всё это прочитано, приходит тем же сообщением.
+    raw: { product: { id: EGG.id }, currentAddress: { name: ADDRESS, phone: PHONE } },
+    position: [LON, LAT],
+  });
+
+  assertNoCanary(JSON.stringify(reply), 'ответ обработчика');
+  assertNoCanary(JSON.stringify(area.bag), 'хранилище после наблюдения');
+
+  assert.equal(calls.length, 1, 'наблюдение должно уехать одним запросом');
+  assertNoCanary(calls[0].init.body, 'тело запроса');
+  const envelope = JSON.parse(calls[0].init.body).envelopes[0];
+  assert.deepEqual(Object.keys(envelope), ENVELOPE_FIELDS, 'в запрос должен уехать конверт §5');
+  assert.equal(envelope.zone, zone.zkey, 'зона — даркстор и ячейка');
+  assert.ok(!envelope.zone.includes(geohash(LAT, LON, 10)), 'в конверт попала точная ячейка, а не грубая');
+});
+
+test('состояние для попапа собирается без адреса и без координат', async () => {
+  const area = fakeArea();
+  const store = createStore(area);
+  await grant(store, '2026-12-01T21:00:00+03:00');
+  const handle = createHandler({ store, now: () => NOW });
+
+  await handle({
+    type: MESSAGE_PRODUCTS,
+    shop: SHOP_ID,
+    zone: zoneFromState(STATE, SHOP_ID),
+    products: [
+      {
+        shop: SHOP_ID,
+        sku: EGG.id,
+        priceMinor: 13000,
+        baseMinor: 14500,
+        unit: 'шт.',
+        amountValue: 10,
+        flags: [],
+        currentAddress: { name: ADDRESS, phone: PHONE },
+      },
+    ],
+  });
+
+  const state = await handle({ type: MESSAGE_STATE });
+  assert.equal(state.ok, true);
+  assertNoCanary(JSON.stringify(state), 'состояние попапа');
 });

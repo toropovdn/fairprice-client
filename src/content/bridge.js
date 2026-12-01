@@ -32,14 +32,18 @@
   ];
 
   function routeOf(url) {
-    let path;
+    let parsed;
     try {
-      path = new URL(String(url), location.href).pathname;
+      parsed = new URL(String(url), location.href);
     } catch {
       return null;
     }
+    // Свой хост обязателен. Путь сам по себе ничего не значит: такой же путь бывает у
+    // чужого адреса, и тогда мы прочитали бы тело чужого ответа — а обещание говорит про
+    // три адреса площадки, не про «любой запрос с таким путём».
+    if (parsed.host !== location.host) return null;
     for (const route of ROUTES) {
-      if (route.re.test(path)) return route.kind;
+      if (route.re.test(parsed.pathname)) return route.kind;
     }
     return null;
   }
