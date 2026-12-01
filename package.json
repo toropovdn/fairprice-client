@@ -8,6 +8,7 @@
     "build": "node tools/make-package.mjs",
     "build:firefox": "node tools/make-package.mjs firefox",
     "build:chrome": "node tools/make-package.mjs chrome",
+    "icons": "node tools/make-icons.mjs",
     "test": "node --test"
   }
 }

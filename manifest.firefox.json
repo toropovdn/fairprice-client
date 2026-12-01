@@ -3,6 +3,12 @@
   "name": "fairprice",
   "version": "0.1.0",
   "description": "Показывает, насколько цена на товар завышена лично для вас: сравнивает цену вашей сессии с каталожной ценой в том же адресе.",
+  "icons": {
+    "16": "src/icons/icon.svg",
+    "32": "src/icons/icon.svg",
+    "48": "src/icons/icon.svg",
+    "128": "src/icons/icon.svg"
+  },
   "permissions": ["storage", "alarms"],
   "host_permissions": ["https://lavka.yandex.ru/*", "https://fairprice.invalid/*"],
   "background": {
