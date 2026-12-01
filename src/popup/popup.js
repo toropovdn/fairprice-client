@@ -80,12 +80,48 @@ function renderRows(list) {
   }
 }
 
+// Состояния, при которых подсказка про настройки нужна: согласия нет, а без него
+// расширение молчит. Отказ и отзыв — тоже «нет»: человек уже сказал «не надо», и это
+// ровно тот случай, когда он может передумать, но подсказка ему не навязывается.
+const NEEDS_CONSENT = new Set(['unset', 'denied', 'revoked']);
+
 async function refreshConsent(store) {
+  let status = null;
   try {
-    text('consent', CONSENT_LABEL[await readStatus(store)] ?? '—');
+    status = await readStatus(store);
+    text('consent', CONSENT_LABEL[status] ?? '—');
   } catch {
     text('consent', 'не прочитано');
   }
+  const hint = byId('settings-hint');
+  if (hint) hint.hidden = !NEEDS_CONSENT.has(status);
+}
+
+// Кнопка «Настройки» (реш. 1.a от 02.12.2026). Попап — единственное место, куда человек
+// попадает сам: в Chrome иконка расширения открывает попап, а не настройки, и владелец
+// именно так и остался без согласия («никакого согласия не запросилось»). Значит, из
+// попапа должна быть дверь на страницу настроек.
+function wireSettings() {
+  const button = byId('settings-btn');
+  if (!button) return;
+  button.addEventListener('click', () => {
+    const api = globalThis.browser ?? globalThis.chrome;
+    try {
+      const result = api.runtime.openOptionsPage();
+      if (result && typeof result.catch === 'function') {
+        result.catch((error) => showSettingsHint(`Страница настроек не открылась: ${error?.message ?? error}`));
+      }
+    } catch (error) {
+      showSettingsHint(`Страница настроек не открылась: ${error?.message ?? error}`);
+    }
+  });
+}
+
+function showSettingsHint(message) {
+  const hint = byId('settings-hint');
+  if (!hint) return;
+  hint.textContent = message;
+  hint.hidden = false;
 }
 
 async function refresh() {
@@ -122,6 +158,7 @@ async function refresh() {
 }
 
 if (typeof document !== 'undefined') {
+  wireSettings();
   refresh().catch((error) => {
     text('at', `сбой попапа: ${error.message}`);
   });

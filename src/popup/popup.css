@@ -72,3 +72,29 @@ td.sku {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   color: #444;
 }
+
+.actions {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: 0 0 8px;
+}
+
+.actions button {
+  font: inherit;
+  font-size: 13px;
+  padding: 4px 10px;
+  border: 1px solid #c9ccd2;
+  border-radius: 6px;
+  background: #fff;
+  color: #1a1a1a;
+  cursor: pointer;
+}
+
+.actions button:hover {
+  background: #eef0f3;
+}
+
+.actions .hint {
+  margin: 0;
+}

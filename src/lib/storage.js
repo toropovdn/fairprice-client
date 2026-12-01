@@ -29,6 +29,11 @@ export const KEYS = Object.freeze({
   dropped: 'dropped',
   observations: 'observations',
   lastRead: 'last_read',
+  // Отметка «страницу настроек уже открывали при установке» (реш. 1.a от 02.12.2026):
+  // не данные о человеке, а память о том, что дверь к согласию уже показана. Нужна
+  // потому, что распакованная сборка в режиме разработчика считается установленной
+  // заново при каждом запуске браузера.
+  onboarded: 'onboarded',
 });
 
 export function createStore(area) {

@@ -628,3 +628,173 @@ test('отзыв: без задачи удаления отправка не п�
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.equal(flushed.length, 0);
 });
+
+// Онбординг (реш. 1.a от 02.12.2026): после установки открывается страница настроек.
+//
+// Причина в том, что согласие даётся только там, а страница магазина его не спрашивает
+// (сделано намеренно — плашки на чужом сайте нет). Владелец 02.12.2026 поставил расширение
+// и не увидел ни одного вопроса: «никакого согласия не запросилось». Иконка в Chrome
+// открывает попап, а не настройки, поэтому после установки человека надо туда привести.
+//
+// Второе условие — отметка в хранилище (найдено пробником на живом Chrome 02.12.2026):
+// распакованная сборка считается установленной заново при КАЖДОМ запуске браузера, и одной
+// причины \`install\` не хватает — вкладка открывалась бы каждый день. Одним тестом проверено
+// и обратное: на обновлении вкладка не открывается вовсе, иначе каждый выпуск швырял бы
+// в лицо постороннюю вкладку.
+
+const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+function installHarness({ openOptionsPage = null } = {}) {
+  const calls = [];
+  let onInstalled = null;
+  let onStartup = null;
+  const runtime = {
+    onMessage: { addListener: () => {} },
+    onStartup: {
+      addListener: (fn) => {
+        onStartup = fn;
+      },
+    },
+    onInstalled: {
+      addListener: (fn) => {
+        onInstalled = fn;
+      },
+    },
+  };
+  if (openOptionsPage) runtime.openOptionsPage = openOptionsPage;
+  const alarms = { create: () => {}, get: async () => ({ name: ALARM_FLUSH }), onAlarm: { addListener: () => {} } };
+  return {
+    runtime,
+    alarms,
+    calls,
+    install: (details) => onInstalled(details),
+    startup: () => onStartup(),
+  };
+}
+
+function onboarding({ store = createStore(fakeArea()), openOptionsPage } = {}) {
+  const harness = installHarness({ openOptionsPage: () => { harness.calls.push("settings"); } });
+  register(harness.runtime, { store, queue: null, alarms: harness.alarms, log: () => {} });
+  return { harness, store };
+}
+
+test("онбординг: при установке расширение само открывает страницу настроек", async () => {
+  const area = fakeArea();
+  const { harness, store } = onboarding({ store: createStore(area) });
+
+  assert.equal(harness.calls.length, 0, "установка ещё не случилась, а настройки уже открыты");
+  harness.install({ reason: "install" });
+  await tick();
+  assert.deepEqual(harness.calls, ["settings"], "после установки настройки обязаны открыться");
+  assert.equal(await store.get(KEYS.onboarded, false), true, "отметка «уже пригласили» не поставлена");
+});
+
+test("онбординг: приглашаем один раз — второй запуск вкладку не открывает", async () => {
+  const { harness } = onboarding();
+
+  // Так это и выглядит у человека с распакованной сборкой: Chrome считает установкой
+  // каждый запуск браузера. Вкладка должна открыться ровно один раз.
+  for (let i = 0; i < 3; i += 1) {
+    harness.install({ reason: "install" });
+    await tick();
+  }
+  assert.deepEqual(harness.calls, ["settings"], "вкладка открылась больше одного раза");
+});
+
+test("онбординг: отзыв согласия чистит отметку, и следующее приглашение снова открывает вкладку", async () => {
+  const area = fakeArea();
+  const store = createStore(area);
+  const { harness } = onboarding({ store });
+
+  harness.install({ reason: "install" });
+  await tick();
+  assert.equal(harness.calls.length, 1);
+
+  // Отзыв удаляет ВСЕ наши ключи (clearAll) — вместе с отметкой. Это правильно: отметка
+  // не данные о человеке, а память о показанной двери, и «мы уже приглашали» после
+  // очистки хранилища неправдой быть не может.
+  await store.clearAll();
+  harness.install({ reason: "install" });
+  await tick();
+  assert.equal(harness.calls.length, 2, "после очистки хранилища приглашение должно повториться");
+});
+
+test("онбординг: на обновлении и на старте браузера настройки не открываются", async () => {
+  const { harness } = onboarding();
+
+  // Причина обновления, обновление браузера и событие без подробностей — вкладка была бы
+  // помехой поверх того, чем человек занят.
+  for (const details of [{ reason: "update" }, { reason: "chrome_update" }, { reason: "shared_module_update" }, {}]) {
+    harness.install(details);
+    await tick();
+  }
+  harness.startup();
+  await tick();
+  assert.deepEqual(harness.calls, [], "вкладка настроек открылась не на установке");
+
+  // И только установка — повод.
+  harness.install({ reason: "install" });
+  await tick();
+  assert.deepEqual(harness.calls, ["settings"]);
+});
+
+test("онбординг: без openOptionsPage и при его ошибке установка не ломается", async () => {
+  // Браузер без этого вызова (или заглушка в тесте) — не повод падать.
+  const without = installHarness();
+  register(without.runtime, { store: createStore(fakeArea()), queue: null, alarms: without.alarms, log: () => {} });
+  without.install({ reason: "install" });
+  await tick();
+
+  // Синхронный отказ: например, «This function must be called during a user gesture».
+  const logged = [];
+  const throwing = installHarness({
+    openOptionsPage: () => {
+      throw new Error("нет жеста пользователя");
+    },
+  });
+  register(throwing.runtime, {
+    store: createStore(fakeArea()),
+    queue: null,
+    alarms: throwing.alarms,
+    log: (...args) => logged.push(args.join(" ")),
+  });
+  throwing.install({ reason: "install" });
+  await tick();
+  assert.equal(logged.length, 1, "отказ открыть настройки должен попасть в журнал");
+  assert.match(logged[0], /страница настроек не открылась/);
+
+  // Асинхронный отказ (Chrome возвращает промис) — тоже только журнал, без необработанного
+  // отказа промиса, который в service worker шумит в консоли расширения.
+  const rejected = [];
+  const failing = installHarness({ openOptionsPage: () => Promise.reject(new Error("вкладку закрыли")) });
+  register(failing.runtime, {
+    store: createStore(fakeArea()),
+    queue: null,
+    alarms: failing.alarms,
+    log: (...args) => rejected.push(args.join(" ")),
+  });
+  failing.install({ reason: "install" });
+  await tick();
+  await tick();
+  assert.equal(rejected.length, 1, "отказ промиса должен попасть в журнал");
+  assert.match(rejected[0], /страница настроек не открылась/);
+});
+
+
+// Попап — вторая дверь на ту же страницу (реш. 1.a). Проверка статическая: разметку
+// без браузера не запустить, но «кнопка исчезла из попапа» — ровно тот дефект, который
+// иначе не заметит ни один тест, а человек упрётся в ту же стену.
+test('попап: есть кнопка «Настройки», и она зовёт openOptionsPage', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const path = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+  const html = await readFile(path.join(root, 'src', 'popup', 'popup.html'), 'utf8');
+  const js = await readFile(path.join(root, 'src', 'popup', 'popup.js'), 'utf8');
+
+  assert.match(html, /id="settings-btn"/, 'в попапе нет кнопки настроек');
+  assert.match(html, />[^<]*Настройки[^<]*</, 'кнопка настроек без подписи «Настройки»');
+  assert.match(js, /openOptionsPage/, 'кнопка настроек никуда не ведёт');
+  assert.match(js, /wireSettings\(\)/, 'обработчик кнопки настроек не подключён');
+});
