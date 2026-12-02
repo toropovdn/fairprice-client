@@ -41,6 +41,10 @@
   // один раз, а не по сообщению на запрос.
   const DEBOUNCE_MS = 400;
   const CAPTURE_KINDS = new Set(['product', 'upsale', 'service-info']);
+  // Виды ответов, пустота в которых — признак поломки, а не норма (см. ниже).
+  const SUSPICIOUS_EMPTY = new Set(['product', 'service-info']);
+  // О чём уже сообщили в консоль: чтобы не повторять одно и то же сообщение.
+  const emptyReports = new Set();
 
   const url = String(location.href);
 
@@ -143,6 +147,17 @@
     }
 
     if (parsed?.zone && parsed.zone.zkey) zone = parsed.zone;
+    // Ответ пришёл, а разобрать в нём нечего — это признак, что на площадке поменялись
+    // поля или разметка (реш. 1.a от 02.12.2026: поломка источника должна быть видна, а
+    // не выглядеть как «ничего не происходит»). Пишем один раз на вид ответа, а не на
+    // каждый ответ: важно первое сообщение, а не сотое. Про допродажу молчим — пустой
+    // список рекомендаций бывает и в норме, а вот карточка товара без товара и сведения
+    // о складе без склада — нет.
+    const parsedProducts = Array.isArray(parsed?.products) ? parsed.products.length : 0;
+    if (!parsedProducts && !parsed?.zone && SUSPICIOUS_EMPTY.has(data.kind) && !emptyReports.has(data.kind)) {
+      emptyReports.add(data.kind);
+      console.warn('[fairprice] ответ есть, а товаров в нём нет:', data.kind);
+    }
     if (groups.merge(zone, parsed?.products)) schedule();
   });
 

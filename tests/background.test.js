@@ -88,7 +88,7 @@ test('батч с согласием записывается, час берёт
     zone: ZONE,
     products: [product(SKU_A), product(SKU_B, 11600, 12900)],
   });
-  assert.deepEqual(reply, { ok: true, saved: 2, skipped: 0 });
+  assert.deepEqual(reply, { ok: true, saved: 2, skipped: 0, repeat: 0 });
 
   const hour = hourFromTs(isoLocal(NOW));
   const bag = area.snapshot()['fp:observations'];
@@ -113,15 +113,65 @@ test('дедупликация: повторный заход в тот же ч�
   assert.equal(Object.keys(area.snapshot()['fp:observations']).length, 1);
 });
 
-test('дедупликация: цена перезаписывается последней увиденной', async () => {
+test('дедупликация: цена часа — первая увиденная, а не последняя (реш. 6.a)', async () => {
+  // Решение 02.12.2026: цена часа фиксируется первым показом. Так же считает приёмник
+  // (у него уникальность по тому же ключу), поэтому клиент и сервер совпадают, а повтор
+  // в том же часу не уходит наружу вовсе.
   const { area, handle } = await grantedStore();
-  await handle({ type: MESSAGE_PRODUCTS, shop: 'lavka', zone: ZONE, products: [product(SKU_A, 13000)] });
-  await handle({ type: MESSAGE_PRODUCTS, shop: 'lavka', zone: ZONE, products: [product(SKU_A, 15000)] });
+  const first = await handle({ type: MESSAGE_PRODUCTS, shop: 'lavka', zone: ZONE, products: [product(SKU_A, 13000)] });
+  const second = await handle({ type: MESSAGE_PRODUCTS, shop: 'lavka', zone: ZONE, products: [product(SKU_A, 15000)] });
+
+  assert.deepEqual(first, { ok: true, saved: 1, skipped: 0, repeat: 0 });
+  assert.deepEqual(second, { ok: true, saved: 0, skipped: 0, repeat: 1 });
 
   const bag = area.snapshot()['fp:observations'];
   const keys = Object.keys(bag);
   assert.equal(keys.length, 1);
-  assert.equal(bag[keys[0]].priceMinor, 15000);
+  assert.equal(bag[keys[0]].priceMinor, 13000, 'цена часа должна остаться первой');
+});
+
+test('повтор в том же часу не уходит в очередь и не обновляет «прочитано»', async () => {
+  const area = fakeArea();
+  const store = createStore(area);
+  await grant(store);
+  const sent = [];
+  const queue = { async enqueue(items) { sent.push(...items); }, async flush() { return { sent: 0 }; }, async pending() { return {}; } };
+  const handle = createHandler({ store, queue, now: () => NOW });
+  const message = { type: MESSAGE_PRODUCTS, shop: 'lavka', zone: ZONE, products: [product(SKU_A)] };
+
+  await handle(message);
+  const lastReadAfterFirst = area.snapshot()['fp:last_read'];
+  const queuedFirst = sent.length;
+  assert.equal(queuedFirst, 1, 'первый показ должен дать один конверт');
+
+  const reply = await handle(message);
+  // Поля про очередь появляются только тогда, когда очередь подключена и пачка собиралась:
+  // повтор в том же часу до очереди не доходит вовсе (реш. 3.A).
+  assert.deepEqual(reply, { ok: true, saved: 0, skipped: 0, repeat: 1 });
+  assert.equal(sent.length, queuedFirst, 'повтор не должен добавлять конверты');
+  assert.deepEqual(area.snapshot()['fp:last_read'], lastReadAfterFirst, 'время «прочитано» не двигается');
+});
+
+test('счётчик живости: считает прочитанное за сегодня и начинается заново на другой день', async () => {
+  const area = fakeArea();
+  const store = createStore(area);
+  await grant(store);
+  const today = createHandler({ store, now: () => new Date(2026, 11, 2, 10, 0, 3) });
+  const tomorrow = createHandler({ store, now: () => new Date(2026, 11, 3, 9, 0, 3) });
+
+  await today({ type: MESSAGE_PRODUCTS, shop: 'lavka', zone: ZONE, products: [product(SKU_A), product(SKU_B)] });
+  const first = area.snapshot()['fp:read_stats'];
+  assert.equal(first.day, isoLocal(new Date(2026, 11, 2, 10, 0, 3)).slice(0, 10));
+  assert.equal(first.count, 2);
+
+  // Тот же час, тот же товар — повтор: счётчик не двигается.
+  await today({ type: MESSAGE_PRODUCTS, shop: 'lavka', zone: ZONE, products: [product(SKU_A), product(SKU_B)] });
+  assert.equal(area.snapshot()['fp:read_stats'].count, 2);
+
+  await tomorrow({ type: MESSAGE_PRODUCTS, shop: 'lavka', zone: ZONE, products: [product(SKU_A)] });
+  const next = area.snapshot()['fp:read_stats'];
+  assert.equal(next.day, isoLocal(new Date(2026, 11, 3, 9, 0, 3)).slice(0, 10));
+  assert.equal(next.count, 1, 'на другой день счёт начинается заново');
 });
 
 test('дедупликация: другой час — другая запись', async () => {
@@ -171,11 +221,13 @@ test('валидация: чужая площадка, битая зона, би
     ok: true,
     saved: 0,
     skipped: 1,
+    repeat: 0,
   });
   assert.deepEqual(await handle({ ...base, products: [{ ...product(SKU_A), priceMinor: 0 }] }), {
     ok: true,
     saved: 0,
     skipped: 1,
+    repeat: 0,
   });
 });
 
@@ -186,7 +238,7 @@ test('валидация: мера не из закрытого списка —
   const ok = product(SKU_A);
   const reply = await handle({ type: MESSAGE_PRODUCTS, shop: 'lavka', zone: ZONE, products: [bad, ok] });
 
-  assert.deepEqual(reply, { ok: true, saved: 1, skipped: 1 });
+  assert.deepEqual(reply, { ok: true, saved: 1, skipped: 1, repeat: 0 });
   const bag = area.snapshot()['fp:observations'];
   assert.equal(Object.keys(bag).length, 1);
   assert.equal(Object.values(bag)[0].sku, SKU_A);
@@ -198,7 +250,7 @@ test('валидация: битый только один товар из па�
   many[137] = { ...many[137], flags: 'не массив' };
 
   const reply = await handle({ type: MESSAGE_PRODUCTS, shop: 'lavka', zone: ZONE, products: many });
-  assert.deepEqual(reply, { ok: true, saved: 199, skipped: 1 });
+  assert.deepEqual(reply, { ok: true, saved: 199, skipped: 1, repeat: 0 });
   assert.equal(Object.keys(area.snapshot()['fp:observations']).length, 199);
 });
 
@@ -209,7 +261,7 @@ test('валидация: пачка длиннее потолка усекае�
   const many = Array.from({ length: 501 }, (_, i) => product(`sku${String(i).padStart(6, '0')}`));
   const reply = await handle({ type: MESSAGE_PRODUCTS, shop: 'lavka', zone: ZONE, products: many });
 
-  assert.deepEqual(reply, { ok: true, saved: 500, skipped: 1 });
+  assert.deepEqual(reply, { ok: true, saved: 500, skipped: 1, repeat: 0 });
   assert.equal(Object.keys(area.snapshot()['fp:observations']).length, 500);
   assert.equal(area.snapshot()['fp:last_read'].count, 500);
 });
@@ -291,6 +343,7 @@ test('состояние для попапа: без согласия списо
     ok: true,
     consent: false,
     lastRead: null,
+    readStats: null,
     list: [],
   });
 });
@@ -365,7 +418,7 @@ test('с очередью пачка превращается в конверт�
     zone: ZONE,
     products: [product(SKU_A), product(SKU_B, 11600, 12900)],
   });
-  assert.deepEqual(reply, { ok: true, saved: 2, skipped: 0, queued: 2, sent: 2 });
+  assert.deepEqual(reply, { ok: true, saved: 2, skipped: 0, repeat: 0, queued: 2, sent: 2 });
   assert.equal(enqueued.length, 2);
 
   const hour = hourFromTs(isoLocal(NOW));

@@ -42,12 +42,12 @@ def pack(src, out):
                 z.write(full, os.path.relpath(full, src))
     with zipfile.ZipFile(out) as z:
         print(out, 'файлов', len(z.namelist()), 'битых', z.testzip() or 'нет')
-pack('dist-chrome', '/srv/goose/share/fairprice/fairprice-chrome-0.1.0.zip')
-pack('dist-firefox', '/srv/goose/share/fairprice/fairprice-firefox-0.1.0.xpi')
+pack('dist-chrome', '/srv/goose/share/fairprice/fairprice-chrome-0.1.1.zip')
+pack('dist-firefox', '/srv/goose/share/fairprice/fairprice-firefox-0.1.1.xpi')
 PY
 ```
 
-Версия берётся из манифестов (`0.1.0`), поэтому имя архива надо менять вместе с версией —
+Версия берётся из манифестов (`0.1.1`), поэтому имя архива надо менять вместе с версией —
 иначе в кабинете окажется архив, который не отличить от предыдущего.
 
 **Собирать архивы в `/tmp` нельзя** (урок 02.12.2026). Служба goose работает с `PrivateTmp=yes`,
@@ -57,7 +57,7 @@ PY
 это обычный каталог на диске, видный всем, и оттуда же они забираются:
 
 ```sh
-scp -i C:\Users\Torop\.ssh\goose_server_torop root@89.23.112.163:/srv/goose/share/fairprice/fairprice-chrome-0.1.0.zip C:\Users\Torop\Downloads\
+scp -i C:\Users\Torop\.ssh\goose_server_torop root@89.23.112.163:/srv/goose/share/fairprice/fairprice-chrome-0.1.1.zip C:\Users\Torop\Downloads\
 ```
 
 Имя `*.xpi` — это тот же самый архив, только с расширением, которое понимает Firefox

@@ -43,6 +43,15 @@ function measure(row) {
   return row.unit ? `${row.amountValue} ${row.unit}` : String(row.amountValue);
 }
 
+// Счётчик живости → строка для человека. «—» значит «счётчика ещё нет» (расширение
+// только поставили или наблюдений не было), а «0 (…)» — что читать перестали: разница
+// здесь важна, поэтому ноль не прячется за прочерком.
+function readStatsLabel(stats) {
+  if (!stats || typeof stats !== 'object' || !Number.isInteger(stats.count)) return '—';
+  const at = typeof stats.at === 'string' ? stats.at.slice(11, 16) : null;
+  return at ? `${stats.count} (в ${at})` : String(stats.count);
+}
+
 function renderRows(list) {
   const tbody = byId('rows');
   const empty = byId('empty');
@@ -154,6 +163,11 @@ async function refresh() {
   text('hour', last?.hour ?? '—');
   text('at', last?.at ?? '—');
   text('count', last ? String(last.count ?? reply.list.length) : '0');
+  // Счётчик живости (реш. 1.a от 02.12.2026): сколько цен прочитано за сегодня и когда
+  // в последний раз. Ответ на вопрос «расширение вообще работает?» — без журналов.
+  // Ноль при открытой лавке и данном согласии означает, что источник перестал читаться,
+  // и это уже повод смотреть, что изменилось на странице.
+  text('seen', readStatsLabel(reply.readStats));
   renderRows(Array.isArray(reply.list) ? reply.list : []);
 }
 

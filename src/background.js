@@ -15,6 +15,10 @@
 // Локально он схлопывает ТОЛЬКО заходы одного человека на устройстве; на сервере
 // тот же ключ, наоборот, группирует наблюдения разных людей — и именно поэтому
 // один человек даёт один голос в час, а не двести.
+//
+// С 02.12.2026 (реш. 3.A и 6.a) ключ работает ещё и как «уже отправлено»: повтор в том
+// же часу не уходит вовсе, а цена часа — та, что человек увидел первой. Так же считает
+// и приёмник (у него уникальность по этому же ключу), то есть клиент и сервер совпадают.
 
 import { createStore, browserArea, KEYS, STORAGE_PREFIX } from './lib/storage.js';
 import { isCollecting, readStatus } from './lib/consent.js';
@@ -171,6 +175,19 @@ export function createHandler({ store, log = () => {}, now = () => new Date(), q
     return list;
   }
 
+  // Счётчик живости (реш. 1.a от 02.12.2026). Число и два времени, ничего больше:
+  // сколько цен прочитано за сегодня и когда это было в последний раз. Он существует
+  // ради одного вопроса человека: «расширение вообще работает?». Без него поломка
+  // источника (магазин переименовал адрес, поменял разметку) выглядит как «ничего не
+  // происходит», и узнаём мы об этом случайно. Наружу счётчик не уходит.
+  async function bumpReadStats(at, added) {
+    const day = typeof at === 'string' ? at.slice(0, 10) : '';
+    const prev = await store.get(KEYS.readStats, null);
+    const same = prev && typeof prev === 'object' && prev.day === day;
+    const count = (same && Number.isInteger(prev.count) ? prev.count : 0) + added;
+    await store.set(KEYS.readStats, { day, count, at });
+  }
+
   async function writeBatch(message) {
     const { shop, zone, products } = message;
     if (typeof shop !== 'string' || !allowed.has(shop)) return { ok: false, error: 'unknown_shop' };
@@ -185,43 +202,67 @@ export function createHandler({ store, log = () => {}, now = () => new Date(), q
     if (!(await isCollecting(store))) return { ok: false, error: 'no_consent' };
 
     // Одна битая позиция не имеет права унести всю пачку (реш. 2a от 30.11.2026):
-    // битые отбрасываем и говорим об этом числами, остальное сохраняем.
-    const valid = [];
-    let rejected = overflow;
-    for (const product of incoming) {
-      if (isProduct(product)) valid.push(product);
-      else rejected += 1;
-    }
-    const skipped = rejected;
-    // В лог — только число. Содержимое отвергнутой позиции в лог не пишем: оно
-    // пришло со страницы, а логи живут дольше и читаются другими.
-    if (skipped) log('[fairprice] пропущено товаров в пачке:', skipped, 'из', products.length);
-    if (!valid.length) {
-      // Сохранять нечего: ничего не пишем и не трогаем lastRead.
-      return { ok: true, saved: 0, skipped };
-    }
+    // битые отбрасываем и говорим об этом числами, остальное сохраняем. Разбор пачки
+    // идёт ниже одной проходкой: он же отсеивает повтор прочитанного в этом часу.
 
     const ts = isoLocal(now());
     const hour = hourFromTs(ts);
     if (!hour) return { ok: false, error: 'bad_time' };
+
+    // Повтор в этом же часу не отправляем (реш. 3.A и 6.a от 02.12.2026). Причина
+    // измерена на живой проверке: при каждом переходе внутри приложения страница
+    // показывала тот же список, и расширение отправляло те же товары ещё раз — за шесть
+    // минут ушло 300 конвертов вместо 149, из них 151 дубликат. Приёмник дубликаты
+    // отсекает, но слать их незачем. Заодно это делает запись часа «первой»: цена,
+    // показанная первой, и есть цена часа — ровно так же считает приёмник (в решении
+    // это названо: клиент и сервер становятся одинаковыми, 6.a).
+    const bag = await store.get(KEYS.observations, null);
+    const observations = bag && typeof bag === 'object' ? bag : {};
+
+    // `fresh` — чего в этом часу ещё нет; карта, а не список, потому что одна и та же
+    // позиция внутри одной пачки тоже не должна стать двумя наблюдениями.
+    const fresh = new Map();
+    let rejected = overflow;
+    let repeats = 0;
+    for (const product of incoming) {
+      if (!isProduct(product)) {
+        rejected += 1;
+        continue;
+      }
+      const key = observationKey({ shop, sku: product.sku, zkey: zone.zkey, hour });
+      // Ключ не собрался — это уже не «данные со страницы»: товар прошёл проверку
+      // контракта, значит не по форме зона или час. Считаем отброшенным, а не молчим.
+      if (!key) {
+        rejected += 1;
+        continue;
+      }
+      if (observations[key] || fresh.has(key)) {
+        repeats += 1;
+        continue;
+      }
+      fresh.set(key, product);
+    }
+    const skipped = rejected;
+    // В лог — только числа. Содержимое отвергнутой позиции в лог не пишем: оно
+    // пришло со страницы, а логи живут дольше и читаются другими.
+    if (skipped) log('[fairprice] пропущено товаров в пачке:', skipped, 'из', products.length);
+    if (repeats) log('[fairprice] повтор: товаров уже прочитано в этом часу:', repeats);
+    if (!fresh.size) {
+      // Нового нечего: ничего не пишем и не трогаем lastRead — тогда попап честно
+      // показывает то же, что и до перехода, а не «только что обновившееся».
+      return { ok: true, saved: 0, skipped, repeat: repeats };
+    }
+    const freshProducts = [...fresh.values()];
 
     // Конверты собираем до записи наблюдений: сборка может упасть (недопустимое
     // поле — это ошибка кода, а не данные со страницы), и тогда пачка не оставит
     // после себя половину работы. Псевдоним установки берётся здесь же: он обязан
     // существовать до первой отправки (§6), а первая отправка — вот эта.
     const envelopes = queue
-      ? await collectEnvelopes({ products: valid, shop, zone, ts, hour })
+      ? await collectEnvelopes({ products: freshProducts, shop, zone, ts, hour })
       : null;
 
-    const bag = await store.get(KEYS.observations, null);
-    const observations = bag && typeof bag === 'object' ? bag : {};
-
-    const keys = [];
-    for (const product of valid) {
-      const key = observationKey({ shop, sku: product.sku, zkey: zone.zkey, hour });
-      if (!key) continue;
-      // Перезаписываем по ключу: цена могла измениться, а нам нужна та, что
-      // человек видел последней в этом часу.
+    for (const [key, product] of fresh) {
       observations[key] = {
         shop,
         sku: product.sku,
@@ -235,8 +276,8 @@ export function createHandler({ store, log = () => {}, now = () => new Date(), q
         amountValue: product.amountValue,
         flags: product.flags,
       };
-      keys.push(key);
     }
+    const keys = [...fresh.keys()];
 
     await store.set(KEYS.observations, observations);
     await store.set(KEYS.lastRead, {
@@ -248,6 +289,9 @@ export function createHandler({ store, log = () => {}, now = () => new Date(), q
       count: keys.length,
       keys,
     });
+    // Счётчик живости: он отвечает на вопрос «а расширение вообще работает?» без
+    // чтения журналов — числом прочитанных за сегодня цен.
+    await bumpReadStats(ts, keys.length);
 
     // Компенсирующая проверка: между isCollecting() и записью есть await, и если
     // ровно в этот момент пришёл отзыв, он уже сделал clearAll при state 'revoked'.
@@ -256,6 +300,7 @@ export function createHandler({ store, log = () => {}, now = () => new Date(), q
     if (!(await isCollecting(store))) {
       await store.remove(KEYS.observations);
       await store.remove(KEYS.lastRead);
+      await store.remove(KEYS.readStats);
       // Отзыв, в отличие от отказа, обязан оставить в хранилище ровно две записи:
       // согласие и задачу удаления. Если он пришёл, пока мы собирали конверты,
       // соль и псевдоним установки уже стёрты `clearAll` — и вернуться не должны.
@@ -288,8 +333,8 @@ export function createHandler({ store, log = () => {}, now = () => new Date(), q
       }
     }
 
-    log('[fairprice] observations', shop, keys.length, 'skipped', skipped);
-    const reply = { ok: true, saved: keys.length, skipped };
+    log('[fairprice] observations', shop, keys.length, 'skipped', skipped, 'repeat', repeats);
+    const reply = { ok: true, saved: keys.length, skipped, repeat: repeats };
     // Поля про очередь появляются только тогда, когда очередь подключена: без неё
     // (тесты, ручной разбор) ответ остаётся прежним.
     if (queue) {
@@ -302,10 +347,11 @@ export function createHandler({ store, log = () => {}, now = () => new Date(), q
   // Чтение для попапа: только своё, ничего не пишем. Без согласия данных нет.
   async function readState() {
     const lastRead = await store.get(KEYS.lastRead, null);
+    const readStats = await store.get(KEYS.readStats, null);
     const bag = await store.get(KEYS.observations, null);
     const observations = bag && typeof bag === 'object' ? Object.values(bag) : [];
     const granted = await isCollecting(store);
-    if (!granted) return { ok: true, consent: false, lastRead: null, list: [] };
+    if (!granted) return { ok: true, consent: false, lastRead: null, readStats: null, list: [] };
 
     const keys = Array.isArray(lastRead?.keys) ? new Set(lastRead.keys) : null;
     const list = keys
@@ -313,7 +359,7 @@ export function createHandler({ store, log = () => {}, now = () => new Date(), q
         observationKey({ shop: o.shop, sku: o.sku, zkey: o.zkey, hour: o.hour }),
       ))
       : [];
-    return { ok: true, consent: true, lastRead, list };
+    return { ok: true, consent: true, lastRead, readStats, list };
   }
 
   return async function handle(message) {
