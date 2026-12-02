@@ -3,7 +3,10 @@ import assert from 'node:assert/strict';
 
 import { createStore, KEYS, STORAGE_PREFIX } from '../src/lib/storage.js';
 import { grant, deny, revoke } from '../src/lib/consent.js';
-import { createHandler, envelopeFromObservation, MESSAGE_PRODUCTS, MESSAGE_STATE, register } from '../src/background.js';
+import {
+  createHandler, envelopeFromObservation, MESSAGE_PRODUCTS, MESSAGE_SEEN, MESSAGE_SEEN_CLEAR,
+  MESSAGE_STATE, register,
+} from '../src/background.js';
 import { isoLocal, hourFromTs } from '../src/lib/time.js';
 import { isEnvelope } from '../src/lib/envelope.js';
 import { ALARM_FLUSH, FLUSH_PERIOD_MIN, PLATFORM_MATCH_PATTERN } from '../src/lib/config.js';
@@ -344,8 +347,82 @@ test('состояние для попапа: без согласия списо
     consent: false,
     lastRead: null,
     readStats: null,
+    probe: [],
     list: [],
   });
+});
+
+// ── Замер имён запросов (реш. 2.a от 02.12.2026) ──────────────────────────────────────
+// Имя пути — это то, что нужно один раз: без имени нельзя вписать в перехват адрес, по
+// которому площадка отдаёт другой раздел каталога. Список копится до команды «Очистить»
+// (так выбрано), поэтому проверяется и очистка.
+
+test('замер: имена копятся, повтор не удваивается, известный адрес не берётся', async () => {
+  const { handle } = await grantedStore();
+
+  assert.deepEqual(await handle({ type: MESSAGE_SEEN, path: '/api/v1/providers/v1/catalog' }), {
+    ok: true,
+    saved: 1,
+    count: 1,
+  });
+  assert.deepEqual(await handle({ type: MESSAGE_SEEN, path: '/api/v1/providers/v1/catalog' }), {
+    ok: true,
+    saved: 0,
+  });
+  // Известный адрес в замере смысла не имеет: он и так под перехватом.
+  assert.deepEqual(await handle({ type: MESSAGE_SEEN, path: '/api/v1/providers/v1/product' }), {
+    ok: true,
+    saved: 0,
+    known: true,
+  });
+  await handle({ type: MESSAGE_SEEN, path: '/api/v1/providers/v2/other-list' });
+
+  const state = await handle({ type: MESSAGE_STATE });
+  assert.deepEqual(state.probe, ['/api/v1/providers/v1/catalog', '/api/v1/providers/v2/other-list']);
+});
+
+test('замер: без согласия имя не записывается', async () => {
+  const area = fakeArea();
+  const store = createStore(area);
+  const handle = createHandler({ store, now: () => NOW });
+
+  assert.deepEqual(await handle({ type: MESSAGE_SEEN, path: '/api/v1/providers/v1/catalog' }), {
+    ok: false,
+    error: 'no_consent',
+  });
+  assert.equal(area.snapshot()['fp:probe_paths'], undefined, 'до согласия в хранилище не должно появиться ничего');
+  assert.deepEqual((await handle({ type: MESSAGE_STATE })).probe, []);
+});
+
+test('замер: строка со строкой параметров и не путь отвергаются', async () => {
+  const { handle } = await grantedStore();
+
+  for (const path of ['/api/v1/x?position[location][0]=37.6', 'api/v1/x', '/'.repeat(300), 42, null]) {
+    const reply = await handle({ type: MESSAGE_SEEN, path });
+    assert.equal(reply.ok, false, `приняли не путь: ${String(path).slice(0, 40)}`);
+  }
+  assert.deepEqual((await handle({ type: MESSAGE_STATE })).probe, []);
+});
+
+test('замер: «Очистить» стирает список, а не прячет его', async () => {
+  const { area, handle } = await grantedStore();
+  await handle({ type: MESSAGE_SEEN, path: '/api/v1/providers/v1/catalog' });
+
+  assert.deepEqual(await handle({ type: MESSAGE_SEEN_CLEAR }), { ok: true, cleared: 1 });
+  assert.equal(area.snapshot()['fp:probe_paths'], undefined);
+  assert.deepEqual((await handle({ type: MESSAGE_STATE })).probe, []);
+});
+
+test('замер: отзыв согласия уносит и список имён', async () => {
+  const { area, store, handle } = await grantedStore();
+  await handle({ type: MESSAGE_SEEN, path: '/api/v1/providers/v1/catalog' });
+  await handle({ type: MESSAGE_PRODUCTS, shop: 'lavka', zone: ZONE, products: [product(SKU_A)] });
+
+  await revoke(store, '2026-11-29T21:05:00+03:00');
+  await store.clearAll();
+
+  assert.equal(area.snapshot()['fp:probe_paths'], undefined, 'после отзыва имён быть не должно');
+  assert.deepEqual((await handle({ type: MESSAGE_STATE })).probe, []);
 });
 
 test('состояние для попапа: с согласием отдаёт то, что прочитано', async () => {

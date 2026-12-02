@@ -37,6 +37,11 @@
     { path: 'src/adapters/samokat.js' },
   ];
   const BRIDGE_MARK = 'fp:capture';
+  // Марка сообщения-замера и тип сообщения в background (реш. 2.a от 02.12.2026).
+  // Строки обязаны совпадать с SEEN_MARK в src/lib/probe.js и MESSAGE_SEEN в
+  // src/background.js: поле `__fp` в первом случае и `type` во втором.
+  const SEEN_MARK = 'fp:seen';
+  const MESSAGE_SEEN = 'fp:seen';
   // Собираем всплеск изменений (страница догружает товары порциями) и отправляем
   // один раз, а не по сообщению на запрос.
   const DEBOUNCE_MS = 400;
@@ -49,6 +54,12 @@
   const url = String(location.href);
 
   const { createGroups } = await import(api.runtime.getURL('src/lib/groups.js'));
+  const { probePath } = await import(api.runtime.getURL('src/lib/probe.js'));
+
+  // Имена запросов, о которых мы уже сообщили (замер, реш. 2.a от 02.12.2026). Список
+  // имён ведёт background — здесь только фильтр и «один раз на документ»: страница шлёт
+  // запросы волнами, а имя от повтора не меняется.
+  const probeSeen = new Set();
 
   let adapter = null;
   for (const entry of ADAPTERS) {
@@ -127,7 +138,26 @@
     if (event.source !== window) return;
     if (event.origin && event.origin !== location.origin) return;
     const data = event.data;
-    if (!data || data.__fp !== BRIDGE_MARK) return;
+    if (!data) return;
+
+    // Замер имён запросов (реш. 2.a от 02.12.2026). Мост пересылает имя пути, а известные
+    // три адреса отбрасываем здесь: они и так под перехватом, и в замере были бы шумом.
+    // Строка обязана совпадать с SEEN_MARK в src/lib/probe.js и MARK_SEEN в bridge.js.
+    if (data.__fp === SEEN_MARK) {
+      const path = probePath(data.path, location.host);
+      if (!path || probeSeen.has(path)) return;
+      probeSeen.add(path);
+      // Ответ не нужен: сбой пересылки (перезапуск service worker) замер не отменяет —
+      // имя останется в списке документа и уйдёт при следующем запросе.
+      try {
+        api.runtime.sendMessage({ type: MESSAGE_SEEN, path }).catch(() => {});
+      } catch {
+        /* молча: замер не должен мешать чтению цен */
+      }
+      return;
+    }
+
+    if (data.__fp !== BRIDGE_MARK) return;
 
     if (data.kind === 'nav') {
       // Переход внутри приложения: серверного состояния может не быть,

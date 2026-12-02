@@ -52,6 +52,53 @@ function readStatsLabel(stats) {
   return at ? `${stats.count} (в ${at})` : String(stats.count);
 }
 
+// Замер имён запросов (реш. 2.a от 02.12.2026). Блок показывается только когда список
+// непуст: у всех остальных попап выглядит как раньше, ни одной лишней строки. Пути
+// выводятся текстом, каждый в своей строке — их надо выделить и переслать тому, кто
+// впишет нужный адрес в перехват.
+function renderProbe(list) {
+  const box = byId('probe-box');
+  const ol = byId('probe-list');
+  if (!box || !ol) return;
+  const paths = Array.isArray(list) ? list.filter((item) => typeof item === 'string') : [];
+  ol.replaceChildren();
+  if (!paths.length) {
+    box.hidden = true;
+    return;
+  }
+  for (const path of paths) {
+    const li = document.createElement('li');
+    li.textContent = path;
+    ol.append(li);
+  }
+  box.hidden = false;
+}
+
+// «Очистить» — единственный способ стереть список: он копится до этой команды (реш. 2.a).
+function wireProbe() {
+  const button = byId('probe-clear');
+  if (!button) return;
+  button.addEventListener('click', () => {
+    const api = globalThis.browser ?? globalThis.chrome;
+    // Ответ словами не проверяем: список виден рядом и он же — доказательство, что очистка
+    // прошла. Ошибку показываем, чтобы нажатие не выглядело как «ничего не произошло».
+    let result;
+    try {
+      result = api.runtime.sendMessage({ type: 'fp:seen:clear' });
+    } catch (error) {
+      showSettingsHint(`Список не очистился: ${error?.message ?? error}`);
+      return;
+    }
+    if (result && typeof result.then === 'function') {
+      result
+        .then(() => refresh())
+        .catch((error) => showSettingsHint(`Список не очистился: ${error?.message ?? error}`));
+    } else {
+      refresh();
+    }
+  });
+}
+
 function renderRows(list) {
   const tbody = byId('rows');
   const empty = byId('empty');
@@ -144,16 +191,19 @@ async function refresh() {
   } catch (error) {
     text('at', `background недоступен: ${error.message}`);
     renderRows([]);
+    renderProbe([]);
     return;
   }
 
   if (!reply || reply.ok !== true) {
     text('at', `ошибка: ${reply?.error ?? 'неизвестно'}`);
     renderRows([]);
+    renderProbe([]);
     return;
   }
   if (reply.consent === false) {
     renderRows([]);
+    renderProbe([]);
     return;
   }
 
@@ -168,11 +218,13 @@ async function refresh() {
   // Ноль при открытой лавке и данном согласии означает, что источник перестал читаться,
   // и это уже повод смотреть, что изменилось на странице.
   text('seen', readStatsLabel(reply.readStats));
+  renderProbe(reply.probe);
   renderRows(Array.isArray(reply.list) ? reply.list : []);
 }
 
 if (typeof document !== 'undefined') {
   wireSettings();
+  wireProbe();
   refresh().catch((error) => {
     text('at', `сбой попапа: ${error.message}`);
   });

@@ -28,12 +28,17 @@ import { isZkey, isGeohash } from './lib/zone.js';
 import { ALARM_FLUSH, FLUSH_PERIOD_MIN, PLATFORM_MATCH_PATTERN } from './lib/config.js';
 import { dayNumber, installHash } from './lib/identity.js';
 import { detectDevice } from './lib/device.js';
+import { knownPath, MAX_PROBE_PATHS, MAX_PROBE_PATH_LEN } from './lib/probe.js';
 import { buildEnvelope } from './lib/envelope.js';
 import { makePair } from './lib/pair.js';
 import { createQueue } from './lib/queue.js';
 
 export const MESSAGE_PRODUCTS = 'fp:products';
 export const MESSAGE_STATE = 'fp:state';
+// Замер имён запросов (реш. 2.a от 02.12.2026): имя незнакомого адреса от загрузчика и
+// команда «Очистить» из попапа. Строки совпадают с MESSAGE_SEEN в content/loader.js.
+export const MESSAGE_SEEN = 'fp:seen';
+export const MESSAGE_SEEN_CLEAR = 'fp:seen:clear';
 
 // Площадки из allow-list (docs/SPEC.md §7). Расширяется одновременно с манифестом.
 export const SHOPS = Object.freeze(['lavka']);
@@ -301,6 +306,7 @@ export function createHandler({ store, log = () => {}, now = () => new Date(), q
       await store.remove(KEYS.observations);
       await store.remove(KEYS.lastRead);
       await store.remove(KEYS.readStats);
+      await store.remove(KEYS.probePaths);
       // Отзыв, в отличие от отказа, обязан оставить в хранилище ровно две записи:
       // согласие и задачу удаления. Если он пришёл, пока мы собирали конверты,
       // соль и псевдоним установки уже стёрты `clearAll` — и вернуться не должны.
@@ -344,6 +350,42 @@ export function createHandler({ store, log = () => {}, now = () => new Date(), q
     return reply;
   }
 
+  // Замер имён запросов (реш. 2.a от 02.12.2026). Имя приходит от загрузчика страницы,
+  // а страница — чужой код, поэтому проверяем его здесь так же, как любое поле от неё:
+  // путь, не параметры, не тело. Замер идёт только при данном согласии — до согласия не
+  // собирается ничего (PRIVACY.md), и это то же правило, что у наблюдений.
+  async function noteSeenPath(path) {
+    if (
+      typeof path !== 'string'
+      || !path.startsWith('/')
+      || path.includes('?')
+      || path.length > MAX_PROBE_PATH_LEN
+    ) {
+      return { ok: false, error: 'bad_path' };
+    }
+    // Известный адрес в замере смысла не имеет: он и так под перехватом. Загрузчик его уже
+    // отсеивает, но своё правило background держит сам — он не доверяет странице.
+    if (knownPath(path)) return { ok: true, saved: 0, known: true };
+    if (!(await isCollecting(store))) return { ok: false, error: 'no_consent' };
+
+    const stored = await store.get(KEYS.probePaths, null);
+    const list = Array.isArray(stored) ? stored.filter((item) => typeof item === 'string') : [];
+    if (list.includes(path)) return { ok: true, saved: 0 };
+    // Потолок — не отказ и не молчание: `full` говорит, что список надо прочитать и
+    // очистить, прежде чем он продолжит наполняться.
+    if (list.length >= MAX_PROBE_PATHS) return { ok: true, saved: 0, full: true };
+    list.push(path);
+    await store.set(KEYS.probePaths, list);
+    return { ok: true, saved: 1, count: list.length };
+  }
+
+  async function clearSeenPaths() {
+    const stored = await store.get(KEYS.probePaths, null);
+    const count = Array.isArray(stored) ? stored.length : 0;
+    await store.remove(KEYS.probePaths);
+    return { ok: true, cleared: count };
+  }
+
   // Чтение для попапа: только своё, ничего не пишем. Без согласия данных нет.
   async function readState() {
     const lastRead = await store.get(KEYS.lastRead, null);
@@ -351,7 +393,11 @@ export function createHandler({ store, log = () => {}, now = () => new Date(), q
     const bag = await store.get(KEYS.observations, null);
     const observations = bag && typeof bag === 'object' ? Object.values(bag) : [];
     const granted = await isCollecting(store);
-    if (!granted) return { ok: true, consent: false, lastRead: null, readStats: null, list: [] };
+    if (!granted) return { ok: true, consent: false, lastRead: null, readStats: null, probe: [], list: [] };
+
+    // Замер имён (реш. 2.a): список нужен попапу целиком — его читает человек глазами.
+    const probeStored = await store.get(KEYS.probePaths, null);
+    const probe = Array.isArray(probeStored) ? probeStored.filter((item) => typeof item === 'string') : [];
 
     const keys = Array.isArray(lastRead?.keys) ? new Set(lastRead.keys) : null;
     const list = keys
@@ -359,7 +405,7 @@ export function createHandler({ store, log = () => {}, now = () => new Date(), q
         observationKey({ shop: o.shop, sku: o.sku, zkey: o.zkey, hour: o.hour }),
       ))
       : [];
-    return { ok: true, consent: true, lastRead, readStats, list };
+    return { ok: true, consent: true, lastRead, readStats, probe, list };
   }
 
   return async function handle(message) {
@@ -368,6 +414,22 @@ export function createHandler({ store, log = () => {}, now = () => new Date(), q
     if (message.type === MESSAGE_STATE) {
       try {
         return await readState();
+      } catch (error) {
+        return { ok: false, error: String(error) };
+      }
+    }
+
+    if (message.type === MESSAGE_SEEN) {
+      try {
+        return await noteSeenPath(message.path);
+      } catch (error) {
+        return { ok: false, error: String(error) };
+      }
+    }
+
+    if (message.type === MESSAGE_SEEN_CLEAR) {
+      try {
+        return await clearSeenPaths();
       } catch (error) {
         return { ok: false, error: String(error) };
       }

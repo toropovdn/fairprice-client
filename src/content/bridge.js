@@ -101,6 +101,29 @@
     return null;
   }
 
+  // ── Замер имён запросов (реш. 2.a от 02.12.2026) ──────────────────────────
+  // Ради этого мост и стоит в главном мире: content script запросов страницы не видит.
+  // Пересылаем ОДНО имя пути — без строки параметров, без тела и без заголовков: в
+  // параметрах запроса площадки лежит адрес доставки (§2.1), и он не уходит ни целиком,
+  // ни кусками. Список ведёт загрузчик (он вычитает три известных адреса), а здесь только
+  // «одно имя — одно сообщение на документ»: иначе список рос бы от числа кликов, а не от
+  // числа разных запросов. Чужой хост не называется даже именем.
+  const MARK_SEEN = 'fp:seen';
+  const seenPaths = new Set();
+
+  function notePath(url) {
+    try {
+      const parsed = new URL(String(url), location.href);
+      if (parsed.host !== location.host) return;
+      const path = parsed.pathname;
+      if (!path || path === '/' || seenPaths.has(path)) return;
+      seenPaths.add(path);
+      send({ __fp: MARK_SEEN, kind: 'seen', path });
+    } catch {
+      /* не адрес — называть нечего */
+    }
+  }
+
   // Из запроса достаём ТОЛЬКО координаты: [долгота, широта]. Всё остальное
   // содержимое запроса остаётся странице.
   function extractPosition(url, bodyText) {
@@ -154,6 +177,8 @@
         url = '';
       }
       const kind = url ? routeOf(url) : null;
+      // Замер до перехвата: имя нужно знать и для тех запросов, которые мы не читаем.
+      if (url) notePath(url);
       const bodyText = init && typeof init.body === 'string' ? init.body : null;
       const position = kind ? extractPosition(url, bodyText) : null;
 
@@ -198,6 +223,12 @@
         }
       } catch {
         kind = null;
+      }
+      // Замер имён — и для тех запросов, которые мы не читаем (см. notePath).
+      try {
+        notePath(this.__fpUrl);
+      } catch {
+        /* необязательный замер не должен ломать отправку */
       }
 
       if (kind) {

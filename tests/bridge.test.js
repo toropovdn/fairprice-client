@@ -217,6 +217,64 @@ test('переход внутри приложения: изолированны
   );
 });
 
+// ── Замер имён запросов (реш. 2.a от 02.12.2026) ──────────────────────────────────────
+// Имя пути нужно, чтобы вписать в перехват адрес, которого мы не знаем. Проверяется, что
+// имя уходит: один раз на документ, без строки параметров (в ней едет адрес доставки), без
+// тела запроса и никогда — для чужого хоста.
+
+function seenMessages(posted) {
+  return posted.filter((message) => message && message.__fp === 'fp:seen');
+}
+
+test('замер: имя незнакомого адреса уходит один раз и без строки параметров', async () => {
+  const { window, posted } = runBridge();
+
+  const target = '/api/v1/providers/v1/catalog?position[location][0]=37.6&position[location][1]=55.7';
+  await window.fetch(target, { method: 'POST', body: pageRequestBody() });
+  await window.fetch(target, { method: 'POST', body: pageRequestBody() });
+
+  const names = seenMessages(posted);
+  assert.equal(names.length, 1, 'имя одного адреса называется один раз, а не на каждый запрос');
+  assert.equal(names[0].path, '/api/v1/providers/v1/catalog', 'в замер идёт путь без параметров');
+  assert.equal(names[0].body, undefined, 'тела запроса в замере нет и быть не должно');
+  assert.ok(!JSON.stringify(names[0]).includes('position'), 'в замер уехала строка параметров запроса');
+  assertNoPrivate({ names }, 'замер имён');
+});
+
+test('замер: чужой хост не называется даже именем', async () => {
+  const { window, posted } = runBridge();
+
+  await window.fetch('https://evil.example/api/v1/providers/v1/catalog');
+
+  assert.deepEqual(seenMessages(posted), [], 'имя чужого запроса не уходит: он нам не нужен и названным');
+});
+
+test('замер: имя приходит и от XMLHttpRequest', () => {
+  const { window, posted } = runBridge();
+
+  const xhr = new window.XMLHttpRequest();
+  xhr.open('GET', '/api/v1/providers/v1/category-list?limit=20');
+  xhr.send();
+
+  const names = seenMessages(posted);
+  assert.equal(names.length, 1);
+  assert.equal(names[0].path, '/api/v1/providers/v1/category-list');
+});
+
+test('замер: корень сайта не значится, а относительный адрес называется как путь', async () => {
+  const { window, posted } = runBridge();
+
+  await window.fetch('https://lavka.yandex.ru/');
+  assert.deepEqual(seenMessages(posted), [], 'корень сайта — не имя запроса: пути у него нет');
+
+  // Относительный адрес — настоящий запрос того же сайта, поэтому называется как путь. Отличить
+  // его от мусора нечем и незачем: страница запрашивала именно этот адрес, и имя у него есть.
+  await window.fetch('api/v1/providers/v1/catalog');
+  const names = seenMessages(posted);
+  assert.equal(names.length, 1);
+  assert.equal(names[0].path, '/api/v1/providers/v1/catalog');
+});
+
 // ── Очередь до первого слушателя (реш. 3.b от 01.12.2026) ──────────────────────────────
 // Мост стартует на document_start, изолированный мир — на document_idle. Ответ площадки,
 // пришедший в этот промежуток, раньше пропадал молча: замер стенда показывал 3 товара из 5.
@@ -232,9 +290,12 @@ test('очередь: ответы до сигнала «слушаю» не т�
 
   ready({ __fp: 'fp:listening' });
 
+  // Порядок с 02.12.2026 (реш. 2.a) начинается с имени адреса: замер идёт через ту же
+  // очередь, что и перехват, — отдельного канала у него нет и быть не должно.
   const kinds = posted.map((message) => message.kind);
-  assert.deepEqual(kinds, ['product', 'nav'], 'накопленное обязано доехать и в том же порядке');
-  assert.equal(posted[0].body.product.currentPrice, 130, 'тело ответа — тоже: иначе цены не будет');
+  assert.deepEqual(kinds, ['seen', 'product', 'nav'], 'накопленное обязано доехать и в том же порядке');
+  const product_ = posted.find((message) => message.kind === 'product');
+  assert.equal(product_.body.product.currentPrice, 130, 'тело ответа — тоже: иначе цены не будет');
   assertNoPrivate({ posted }, 'отложенная пересылка');
 });
 
@@ -244,15 +305,19 @@ test('очередь: после сигнала сообщения уходят 
     respond: () => fakeResponse('{"product":{"id":"55ed"}}'),
   });
 
+  const captures = () => posted.filter((message) => message && message.__fp === 'fp:capture').length;
+
   await window.fetch(PRODUCT_PATH, { method: 'POST', body: pageRequestBody() });
   ready({ __fp: 'fp:listening' });
-  assert.equal(posted.length, 1, 'накопленное ушло один раз');
+  assert.equal(captures(), 1, 'накопленное ушло один раз');
+  const afterFirst = posted.length;
 
   await window.fetch(SERVICE_PATH, { method: 'POST', body: pageRequestBody() });
-  assert.equal(posted.length, 2, 'после сигнала пересылка идёт сразу');
+  assert.equal(captures(), 2, 'после сигнала пересылка идёт сразу');
+  assert.equal(posted.length, afterFirst + 2, 'вместе с ответом уходит и имя пути — тоже один раз');
 
   ready({ __fp: 'fp:listening' });
-  assert.equal(posted.length, 2, 'повторный сигнал не должен отдавать одно и то же дважды');
+  assert.equal(posted.length, afterFirst + 2, 'повторный сигнал не должен отдавать одно и то же дважды');
 });
 
 test('очередь: чужое сообщение за сигнал не принимается', async () => {
@@ -279,5 +344,7 @@ test('очередь: без слушателя она не растёт бес�
   }
 
   assert.deepEqual(posted, [], 'наружу по-прежнему ничего: слушателя нет');
-  assert.equal(window.__fpDropped, 10, 'за потолком очереди (50) выброшенное обязано быть посчитано');
+  // 60 ответов плюс одно имя пути (замер, реш. 2.a) — это 61 сообщение при потолке 50.
+  // Имя пути здесь и есть самое старое, поэтому выбрасывается первым: замер уступает ценам.
+  assert.equal(window.__fpDropped, 11, 'за потолком очереди (50) выброшенное обязано быть посчитано');
 });

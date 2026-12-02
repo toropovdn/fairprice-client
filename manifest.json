@@ -35,7 +35,8 @@
         "src/adapters/*.js",
         "src/lib/groups.js",
         "src/lib/product.js",
-        "src/lib/zone.js"
+        "src/lib/zone.js",
+        "src/lib/probe.js"
       ],
       "matches": ["https://lavka.yandex.ru/*"]
     }
