@@ -31,7 +31,7 @@
 // клиенте — лечится на приёмнике: там уникальный индекс по
 // `(shop, sku, zone, hour, install_h)` и вставка «если такого ещё нет» (шаг 5, SPEC §6).
 
-import { BATCH_SIZE, QUEUE_CAP, receiverUrl, retryDelayMin } from './config.js';
+import { BATCH_SIZE, MAX_BATCHES_PER_FLUSH, QUEUE_CAP, receiverUrl, retryDelayMin } from './config.js';
 import { isCollecting } from './consent.js';
 import { ENVELOPE_VERSION, isEnvelope } from './envelope.js';
 import { KEYS } from './storage.js';
@@ -118,6 +118,7 @@ export function createQueue({
   log = () => {},
   cap = QUEUE_CAP,
   batchSize = BATCH_SIZE,
+  maxBatches = MAX_BATCHES_PER_FLUSH,
   timeoutMs = REQUEST_TIMEOUT_MS,
 } = {}) {
   if (!store || typeof store.get !== 'function') throw new TypeError('queue: нужен store');
@@ -297,25 +298,37 @@ export function createQueue({
     // Снимать задачи отсюда нельзя: это дело согласия (`consent.js`).
     if (envelopes.length) {
       if (await isCollecting(store)) {
-        const batch = envelopes.filter((task) => isDue(task, nowMs)).slice(0, batchSize);
-        if (batch.length) {
+        // Пачка за пачкой, а не одна за вызов (реш. 2.b от 02.12.2026). Замер живой
+        // проверки: в попапе 149 товаров, на приёмнике 50 — остальные ждали следующего
+        // триггера. Человек видит в этом потерю, а не расписание. Потолок на размер
+        // запроса не меняется (`batchSize`), меняется только сколько раз за пробуждение
+        // мы его отправляем (`maxBatches`).
+        const due = envelopes.filter((task) => isDue(task, nowMs));
+        for (let round = 0; round < maxBatches; round += 1) {
+          const batch = due.slice(round * batchSize, (round + 1) * batchSize);
+          if (!batch.length) break;
           const result = await post('envelopes', {
             v: ENVELOPE_VERSION,
             envelopes: batch.map((task) => task.envelope),
           });
           if (result.ok) {
             for (const task of batch) remove.add(taskKey(task));
-            sent = batch.length;
-          } else if (result.permanent) {
+            sent += batch.length;
+            continue;
+          }
+          // Дальше отправлять нечего: сеть легла (или приёмник отказал) — это одна
+          // причина на все пачки, и повторять её пять раз подряд смысла нет.
+          if (result.permanent) {
             // Приёмник отверг сам конверт: повторять бессмысленно, и оставлять
             // такое в очереди значит копить то, что не примут никогда.
             for (const task of batch) remove.add(taskKey(task));
-            rejected = batch.length;
+            rejected += batch.length;
             log('[fairprice] приёмник отверг пачку:', result.status);
           } else {
             for (const task of batch) postpone.add(taskKey(task));
-            failed = batch.length;
+            failed += batch.length;
           }
+          break;
         }
       } else {
         // Согласия нет — конверты не уходят и остаются на месте.

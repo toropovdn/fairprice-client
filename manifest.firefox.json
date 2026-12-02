@@ -9,7 +9,7 @@
     "48": "src/icons/icon.svg",
     "128": "src/icons/icon.svg"
   },
-  "permissions": ["storage", "alarms"],
+  "permissions": ["storage", "alarms", "scripting"],
   "host_permissions": ["https://lavka.yandex.ru/*", "https://api.myalt.ru/*"],
   "background": {
     "scripts": ["src/background.js"],

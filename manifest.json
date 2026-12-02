@@ -9,7 +9,7 @@
     "48": "src/icons/icon-48.png",
     "128": "src/icons/icon-128.png"
   },
-  "permissions": ["storage", "alarms"],
+  "permissions": ["storage", "alarms", "scripting"],
   "minimum_chrome_version": "121",
   "host_permissions": ["https://lavka.yandex.ru/*", "https://api.myalt.ru/*"],
   "background": {

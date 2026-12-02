@@ -86,7 +86,7 @@ test('пермишены строго по спеке §7: без геолока
     );
     assert.deepEqual(
       m.permissions,
-      ['storage', 'alarms'],
+      ['storage', 'alarms', 'scripting'],
       `${label}: список пермишенов разошёлся со спекой §7`,
     );
     assert.ok(
@@ -99,6 +99,23 @@ test('пермишены строго по спеке §7: без геолока
 test('version совпадает с package.json', () => {
   assert.equal(chrome.version, pkg.version);
   assert.equal(firefox.version, pkg.version);
+});
+
+// Вставка в уже открытые вкладки (реш. 1.b от 02.12.2026) ищет вкладки по шаблону адреса
+// площадки, а манифест объявляет тот же адрес в content_scripts и host_permissions.
+// Расхождение тут тихое: `tabs.query` вернёт пусто, вставка не произойдёт, и человек
+// снова увидит «согласие дано, товаров ноль» — ровно то, что нашли живой проверкой.
+test('адрес площадки в манифесте — тот же, по которому ищутся уже открытые вкладки', async () => {
+  const { PLATFORM_MATCH_PATTERN } = await import('../src/lib/config.js');
+  for (const [label, m] of [['Chrome', chrome], ['Firefox', firefox]]) {
+    for (const entry of m.content_scripts ?? []) {
+      for (const pattern of entry.matches ?? []) {
+        assert.equal(pattern, PLATFORM_MATCH_PATTERN, `${label}: content_scripts.matches разошёлся с конфигом`);
+      }
+    }
+    assert.ok(m.host_permissions.includes(PLATFORM_MATCH_PATTERN), `${label}: площадки нет в host_permissions`);
+    assert.ok(m.permissions.includes('scripting'), `${label}: без scripting вставка в открытые вкладки не работает`);
+  }
 });
 
 // Адрес приёмника объявлен ровно в одном месте — src/lib/config.js. Манифест обязан

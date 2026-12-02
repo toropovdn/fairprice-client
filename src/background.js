@@ -21,7 +21,7 @@ import { isCollecting, readStatus } from './lib/consent.js';
 import { isoLocal, hourFromTs, observationKey } from './lib/time.js';
 import { UNITS } from './lib/product.js';
 import { isZkey, isGeohash } from './lib/zone.js';
-import { ALARM_FLUSH, FLUSH_PERIOD_MIN } from './lib/config.js';
+import { ALARM_FLUSH, FLUSH_PERIOD_MIN, PLATFORM_MATCH_PATTERN } from './lib/config.js';
 import { dayNumber, installHash } from './lib/identity.js';
 import { detectDevice } from './lib/device.js';
 import { buildEnvelope } from './lib/envelope.js';
@@ -38,6 +38,14 @@ export const SHOPS = Object.freeze(['lavka']);
 // Потолок — не отказ: лишнее отбрасывается и считается в skipped (реш. 2a от
 // 30.11.2026). Отвергать пачку целиком значило бы терять наблюдения из-за размера.
 const MAX_BATCH = 500;
+
+// Файлы, которые ставятся в открытую вкладку (реш. 1.b от 02.12.2026). Те же два, что
+// объявлены в манифесте: мост — в главный мир, загрузчик — в изолированный. Порядок
+// важен: мост копит перехваченное до сигнала «слушаю», а загрузчик этот сигнал шлёт.
+const CONTENT_FILES = Object.freeze({
+  bridge: 'src/content/bridge.js',
+  loader: 'src/content/loader.js',
+});
 
 const SKU_RE = /^[A-Za-z0-9_-]{6,64}$/;
 const FLAG_RE = /^[a-z0-9:_-]{1,64}$/i;
@@ -331,7 +339,7 @@ export function createHandler({ store, log = () => {}, now = () => new Date(), q
 
 // Подключение к браузеру. Очередь и будильник — часть шага 6; и то, и другое
 // необязательно, чтобы тесты могли собрать обработчик без браузера целиком.
-export function register(runtime, { store = createStore(browserArea()), log, queue = null, alarms = null, storage = null } = {}) {
+export function register(runtime, { store = createStore(browserArea()), log, queue = null, alarms = null, storage = null, scripting = null, tabs = null } = {}) {
   const logger = log ?? ((...args) => console.debug(...args));
   const handle = createHandler({ store, log: logger, queue });
   runtime.onMessage.addListener((message, _sender, sendResponse) => {
@@ -369,6 +377,53 @@ export function register(runtime, { store = createStore(browserArea()), log, que
     });
   }
 
+  // Вставка в уже открытые вкладки площадки (реш. 1.b от 02.12.2026).
+  //
+  // Зачем это вообще: content-скрипты вставляет браузер только при загрузке документа,
+  // поэтому вкладка, открытая раньше согласия, остаётся без них до F5. Живая проверка
+  // 02.12.2026 ровно на это и наткнулась: в попапе «согласие: дано», «Товаров 0», и
+  // человеку неоткуда узнать, что дело в старой вкладке, — а выглядит это как «расширение
+  // не работает». Теперь после согласия расширение вставляет скрипты само.
+  //
+  // До согласия не вставляем: читать страницу незачем, пока разрешения нет. Это не
+  // формальность — обещание в PRIVACY.md звучит как «до согласия не собирается ничего».
+  //
+  // Двойной вставки не боимся по построению: у обоих файлов есть отметка «уже поставлен»
+  // (`window.__fpBridgeInstalled`, `globalThis.__fpLoaderInstalled`), и повторный запуск
+  // выходит сразу. Без отметки вышло бы хуже, чем без вставки: второй загрузчик завёл бы
+  // свои группы и отправил те же товары ещё раз, и в агрегате «одна установка» стала бы
+  // «двумя» (сервер считает строки, а не установки).
+  const injectOpenTabs = async () => {
+    if (!scripting || typeof scripting.executeScript !== 'function') return { injected: 0, reason: 'no_scripting' };
+    if (!tabs || typeof tabs.query !== 'function') return { injected: 0, reason: 'no_tabs' };
+    if (!(await isCollecting(store))) return { injected: 0, reason: 'no_consent' };
+
+    let list;
+    try {
+      list = await tabs.query({ url: PLATFORM_MATCH_PATTERN });
+    } catch (error) {
+      logger('[fairprice] список открытых вкладок не получен:', String(error));
+      return { injected: 0, reason: 'query_failed' };
+    }
+
+    let injected = 0;
+    for (const tab of Array.isArray(list) ? list : []) {
+      // Вкладка без числового id — не наша забота (Chrome отдаёт такие для служебных
+      // страниц). Пропускаем молча: ругаться тут не на что.
+      if (!Number.isInteger(tab?.id)) continue;
+      try {
+        await scripting.executeScript({ target: { tabId: tab.id }, files: [CONTENT_FILES.bridge], world: 'MAIN' });
+        await scripting.executeScript({ target: { tabId: tab.id }, files: [CONTENT_FILES.loader] });
+        injected += 1;
+      } catch (error) {
+        // Сбой на одной вкладке не повод бросать остальные: у человека их может быть
+        // несколько, и «вставилось где смогли» лучше, чем «не вставилось нигде».
+        logger('[fairprice] вставка в открытую вкладку не удалась:', String(error));
+      }
+    }
+    return { injected, reason: 'ok' };
+  };
+
   // Отзыв согласия отправляем сразу, а не будильником (реш. 1.a от 18:43). Кнопка
   // «отозвать» живёт на странице настроек и кладёт задачу в очередь сама — service worker
   // об этом не знает, а будильник просыпается раз в 15 минут. Получалось, что человеку
@@ -379,8 +434,20 @@ export function register(runtime, { store = createStore(browserArea()), log, que
   // работает и в только что открытом браузере.
   if (storage && typeof storage.onChanged?.addListener === 'function') {
     const queueKey = `${STORAGE_PREFIX}${KEYS.queue}`;
+    const consentKey = `${STORAGE_PREFIX}${KEYS.consent}`;
     storage.onChanged.addListener((changes, areaName) => {
       if (areaName && areaName !== 'local') return;
+
+      // Согласие только что дано — вкладки, открытые раньше, о нём не знают: у них нет
+      // наших скриптов. Ставим их туда сами (реш. 1.b от 02.12.2026). Смотрим именно
+      // переход в «дано»: повторные записи согласия вставку не повторяют (она идемпотентна,
+      // но лишний вызов на каждое изменение хранилища — это лишняя работа на ровном месте).
+      const consent = changes ? changes[consentKey] : null;
+      const wasGranted = consent?.oldValue?.state === 'granted';
+      if (consent?.newValue?.state === 'granted' && !wasGranted) {
+        injectOpenTabs().catch((error) => logger('[fairprice] вставка в открытые вкладки:', String(error)));
+      }
+
       const change = changes ? changes[queueKey] : null;
       const tasks = change?.newValue;
       if (!Array.isArray(tasks)) return;
@@ -445,5 +512,16 @@ if (api?.runtime) {
   // fetch передаём обёрткой, а не ссылкой: вызов `fetch` без получателя в браузере
   // бросает «Illegal invocation».
   const queue = createQueue({ store, fetch: (...args) => globalThis.fetch(...args), log: logger });
-  register(api.runtime, { store, log: logger, queue, alarms: api.alarms ?? null, storage: api.storage ?? null });
+  register(api.runtime, {
+    store,
+    log: logger,
+    queue,
+    alarms: api.alarms ?? null,
+    storage: api.storage ?? null,
+    // Вставка в уже открытые вкладки: `scripting` — сам вызов, `tabs` — поиск вкладок
+    // площадки. Оба API необязательны: без них расширение работает как раньше, только
+    // человеку придётся перезагрузить страницу лавки руками.
+    scripting: api.scripting ?? null,
+    tabs: api.tabs ?? null,
+  });
 }

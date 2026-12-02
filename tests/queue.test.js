@@ -5,7 +5,14 @@ import { createStore, KEYS } from '../src/lib/storage.js';
 import { grant } from '../src/lib/consent.js';
 import { applyCap, createQueue } from '../src/lib/queue.js';
 import { buildEnvelope } from '../src/lib/envelope.js';
-import { RETRY_MINUTES, receiverUrl, retryDelayMin, BATCH_SIZE, QUEUE_CAP } from '../src/lib/config.js';
+import {
+  RETRY_MINUTES,
+  receiverUrl,
+  retryDelayMin,
+  BATCH_SIZE,
+  QUEUE_CAP,
+  MAX_BATCHES_PER_FLUSH,
+} from '../src/lib/config.js';
 
 const SKU = '55ed76e6da8941c0bab1218787e45877000200010001';
 const TS = '2026-11-30T21:00:03+03:00';
@@ -54,17 +61,18 @@ function envelope(over = {}) {
 // Приёмник под нашим контролем: можно «выключить», заставить отвечать 400 и
 // посмотреть, что именно ушло в запросе.
 function makeServer() {
-  const state = { up: true, status: 200, calls: [] };
+  // failFrom — номер запроса, начиная с которого сеть «легла» (0 — лежит сразу).
+  const state = { up: true, status: 200, calls: [], failFrom: Infinity };
   async function fetch(url, init) {
     const call = { url, init, body: JSON.parse(init.body) };
     state.calls.push(call);
-    if (!state.up) throw new Error('ECONNREFUSED');
+    if (!state.up || state.calls.length >= state.failFrom) throw new Error('ECONNREFUSED');
     return { ok: state.status >= 200 && state.status < 300, status: state.status };
   }
   return { state, fetch };
 }
 
-async function setup({ granted = true, cap, batchSize } = {}) {
+async function setup({ granted = true, cap, batchSize, maxBatches } = {}) {
   const area = fakeArea();
   const store = createStore(area);
   if (granted) await grant(store, TS);
@@ -76,6 +84,7 @@ async function setup({ granted = true, cap, batchSize } = {}) {
     now: () => new Date(nowMs),
     cap,
     batchSize,
+    maxBatches,
   });
   return {
     area,
@@ -122,30 +131,73 @@ test('к приёмнику не идут cookies и не уходит Referer',
   assert.equal(init.headers['content-type'], 'application/json');
 });
 
-test('пачка не длиннее 50: остальное уходит следующими отправками', async () => {
-  const { queue, server } = await setup({ batchSize: 50 });
+test('запрос не длиннее 50, но за один flush уходит несколько пачек', async () => {
+  const { queue, server } = await setup({ batchSize: 50, maxBatches: 5 });
   const many = Array.from({ length: 120 }, (_, i) => envelope({ sku: `sku${String(i).padStart(6, '0')}` }));
   await queue.enqueue(many);
 
-  assert.equal((await queue.flush()).sent, 50);
-  assert.equal((await queue.flush()).sent, 50);
-  assert.equal((await queue.flush()).sent, 20);
+  // Реш. 2.b от 02.12.2026: живая проверка показала 149 прочитанных товаров и 50
+  // доехавших — остальные ждали следующего пробуждения. Теперь за один вызов уходит
+  // столько пачек, сколько нужно (до потолка), но каждая по-прежнему не длиннее 50.
+  assert.equal((await queue.flush()).sent, 120);
   assert.deepEqual(server.state.calls.map((c) => envelopeTasks(c.body).length), [50, 50, 20]);
   assert.equal((await queue.pending()).total, 0);
 });
 
+test('потолок пачек за один flush держит остаток в очереди', async () => {
+  const { queue, server } = await setup({ batchSize: 10, maxBatches: 3 });
+  const many = Array.from({ length: 45 }, (_, i) => envelope({ sku: `sku${String(i).padStart(6, '0')}` }));
+  await queue.enqueue(many);
+
+  assert.equal((await queue.flush()).sent, 30, 'за один вызов ушло больше потолка');
+  assert.equal(server.state.calls.length, 3, 'запросов больше потолка');
+  assert.equal((await queue.pending()).total, 15, 'остаток обязан ждать следующего вызова');
+
+  assert.equal((await queue.flush()).sent, 15);
+  assert.equal((await queue.pending()).total, 0);
+});
+
+test('сбой сети посреди flush: следующие пачки не отправляются, ушедшее не повторяется', async () => {
+  // Первую пачку приёмник принял, вторую — сеть. Третью пробовать бессмысленно:
+  // причина отказа одна на все пачки, и повторять её трижды за одно пробуждение
+  // значит трижды ждать таймаут.
+  const { queue, server, area } = await setup({ batchSize: 10, maxBatches: 5 });
+  const many = Array.from({ length: 35 }, (_, i) => envelope({ sku: `sku${String(i).padStart(6, '0')}` }));
+  await queue.enqueue(many);
+  server.state.failFrom = 2;
+
+  const result = await queue.flush();
+  assert.equal(result.sent, 10);
+  assert.equal(result.failed, 10);
+  assert.equal(server.state.calls.length, 2, 'после сбоя отправка обязана остановиться');
+
+  const left = await queue.pending();
+  assert.equal(left.total, 25, 'отложенные и непопробованные конверты остаются в очереди');
+});
+
 // Значения по умолчанию проверяются отдельно: тест выше подставляет размер пачки
 // сам и пережил бы любую ошибку в константе (замечание ревью 30.11.2026).
-test('по умолчанию: пачка 50, потолок очереди 1000', async () => {
+test('по умолчанию: пачка 50, потолок очереди 1000, пачек за flush 5', async () => {
   assert.equal(BATCH_SIZE, 50);
   assert.equal(QUEUE_CAP, 1000);
+  assert.equal(MAX_BATCHES_PER_FLUSH, 5);
 
   const { queue, server } = await setup();
   const many = Array.from({ length: 51 }, (_, i) => envelope({ sku: `sku${String(i).padStart(6, '0')}` }));
   await queue.enqueue(many);
-  assert.equal((await queue.flush()).sent, 50);
-  assert.equal((await queue.pending()).total, 1);
-  assert.equal(envelopeTasks(server.state.calls[0].body).length, 50);
+  assert.equal((await queue.flush()).sent, 51);
+  assert.equal((await queue.pending()).total, 0);
+  assert.deepEqual(server.state.calls.map((c) => envelopeTasks(c.body).length), [50, 1]);
+});
+
+test('по умолчанию потолок пачек не больше пяти: 260 конвертов уходят не все', async () => {
+  const { queue, server } = await setup();
+  const many = Array.from({ length: 260 }, (_, i) => envelope({ sku: `sku${String(i).padStart(6, '0')}` }));
+  await queue.enqueue(many);
+
+  assert.equal((await queue.flush()).sent, 250, 'за один flush ушло больше пяти пачек');
+  assert.equal(server.state.calls.length, 5);
+  assert.equal((await queue.pending()).total, 10);
 });
 
 // Хранилище браузера — не транзакционная база: без замка два параллельных

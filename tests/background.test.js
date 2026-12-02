@@ -6,7 +6,7 @@ import { grant, deny, revoke } from '../src/lib/consent.js';
 import { createHandler, envelopeFromObservation, MESSAGE_PRODUCTS, MESSAGE_STATE, register } from '../src/background.js';
 import { isoLocal, hourFromTs } from '../src/lib/time.js';
 import { isEnvelope } from '../src/lib/envelope.js';
-import { ALARM_FLUSH, FLUSH_PERIOD_MIN } from '../src/lib/config.js';
+import { ALARM_FLUSH, FLUSH_PERIOD_MIN, PLATFORM_MATCH_PATTERN } from '../src/lib/config.js';
 
 const ZONE = { zkey: 'lavka:108603@ucf3x0', gh5Coarse: 'ucf3x', source: 'depot' };
 const NOW = new Date(2026, 10, 29, 21, 0, 3);
@@ -797,4 +797,200 @@ test('попап: есть кнопка «Настройки», и она зов
   assert.match(html, />[^<]*Настройки[^<]*</, 'кнопка настроек без подписи «Настройки»');
   assert.match(js, /openOptionsPage/, 'кнопка настроек никуда не ведёт');
   assert.match(js, /wireSettings\(\)/, 'обработчик кнопки настроек не подключён');
+});
+
+// Вставка в уже открытые вкладки (реш. 1.b от 02.12.2026).
+//
+// Живая проверка 02.12.2026: владелец поставил расширение, дал согласие, пошёл в Лавку —
+// а вкладка была открыта РАНЬШЕ, и content-скриптов в ней нет (их вставляет браузер при
+// загрузке документа). В попапе при этом «согласие: дано» и «Товаров 0»: человек видит
+// «расширение не работает» вместо «перезагрузите страницу». Поэтому после согласия
+// расширение вставляет скрипты само — в те вкладки площадки, что уже открыты.
+function injectHarness({ tabsList = [{ id: 7 }, { id: 8 }], failingTabs = [] } = {}) {
+  const calls = [];
+  const queries = [];
+  const logs = [];
+  let onStorageChange = null;
+  const runtime = {
+    onMessage: { addListener: () => {} },
+    onStartup: { addListener: () => {} },
+    onInstalled: { addListener: () => {} },
+  };
+  const storage = {
+    onChanged: {
+      addListener: (fn) => {
+        onStorageChange = fn;
+      },
+    },
+  };
+  const tabs = {
+    query: async (filter) => {
+      queries.push(filter);
+      return tabsList;
+    },
+  };
+  const scripting = {
+    executeScript: async (options) => {
+      calls.push(options);
+      if (failingTabs.includes(options.target.tabId)) throw new Error('нет доступа к вкладке');
+    },
+  };
+  return {
+    runtime,
+    storage,
+    tabs,
+    scripting,
+    calls,
+    queries,
+    logs,
+    change: (changes, area = 'local') => onStorageChange(changes, area),
+    log: (...args) => logs.push(args.join(' ')),
+  };
+}
+
+function consentChange(from, to) {
+  return {
+    [`${STORAGE_PREFIX}${KEYS.consent}`]: {
+      oldValue: from === null ? undefined : { state: from },
+      newValue: { state: to },
+    },
+  };
+}
+
+test('вставка в открытые вкладки: после согласия скрипты ставятся в уже открытые вкладки лавки', async () => {
+  const store = createStore(fakeArea());
+  await grant(store, NOW.toISOString());
+  const harness = injectHarness();
+  register(harness.runtime, {
+    store,
+    queue: null,
+    alarms: null,
+    storage: harness.storage,
+    scripting: harness.scripting,
+    tabs: harness.tabs,
+    log: harness.log,
+  });
+
+  harness.change(consentChange('unset', 'granted'));
+  await tick();
+
+  // Вкладки ищутся по тому же шаблону, что стоит в манифесте, — иначе поиск молча
+  // промахнётся мимо нужных вкладок и «согласие дано, товаров ноль» вернётся.
+  assert.deepEqual(harness.queries, [{ url: PLATFORM_MATCH_PATTERN }], 'вкладки искали не по адресу площадки');
+  assert.deepEqual(
+    harness.calls.map((c) => [c.target.tabId, c.files[0], c.world ?? 'ISOLATED']),
+    [
+      [7, 'src/content/bridge.js', 'MAIN'],
+      [7, 'src/content/loader.js', 'ISOLATED'],
+      [8, 'src/content/bridge.js', 'MAIN'],
+      [8, 'src/content/loader.js', 'ISOLATED'],
+    ],
+    'мост обязан идти в главный мир, загрузчик — в изолированный, и оба в каждую вкладку',
+  );
+});
+
+test('вставка в открытые вкладки: без согласия не вставляем ничего', async () => {
+  for (const [from, to] of [[null, 'unset'], ['unset', 'denied'], ['granted', 'revoked']]) {
+    const store = createStore(fakeArea());
+    if (from === 'granted') await grant(store, NOW.toISOString());
+    const harness = injectHarness();
+    register(harness.runtime, {
+      store,
+      queue: null,
+      alarms: null,
+      storage: harness.storage,
+      scripting: harness.scripting,
+      tabs: harness.tabs,
+      log: harness.log,
+    });
+
+    harness.change(consentChange(from, to));
+    await tick();
+    assert.equal(harness.queries.length, 0, `вкладки искали при состоянии «${to}»`);
+    assert.equal(harness.calls.length, 0, `вставка была при состоянии «${to}»`);
+  }
+});
+
+test('вставка в открытые вкладки: повторная запись согласия не вставляет второй раз', async () => {
+  const store = createStore(fakeArea());
+  await grant(store, NOW.toISOString());
+  const harness = injectHarness();
+  register(harness.runtime, {
+    store,
+    queue: null,
+    alarms: null,
+    storage: harness.storage,
+    scripting: harness.scripting,
+    tabs: harness.tabs,
+    log: harness.log,
+  });
+
+  harness.change(consentChange('granted', 'granted'));
+  await tick();
+  assert.equal(harness.calls.length, 0, 'вставка повторилась на перезаписи того же согласия');
+
+  // А вот переход из «не задано» в «дано» — повод.
+  harness.change(consentChange('unset', 'granted'));
+  await tick();
+  assert.equal(harness.calls.length, 4, 'переход в «дано» обязан вставить скрипты в обе вкладки');
+});
+
+test('вставка в открытые вкладки: сбой в одной вкладке не мешает остальным и виден в журнале', async () => {
+  const store = createStore(fakeArea());
+  await grant(store, NOW.toISOString());
+  const harness = injectHarness({
+    tabsList: [{ id: 1 }, { id: 'нет-числа' }, { id: 2 }],
+    failingTabs: [1],
+  });
+  register(harness.runtime, {
+    store,
+    queue: null,
+    alarms: null,
+    storage: harness.storage,
+    scripting: harness.scripting,
+    tabs: harness.tabs,
+    log: harness.log,
+  });
+
+  harness.change(consentChange('unset', 'granted'));
+  await tick();
+
+  assert.deepEqual(
+    harness.calls.filter((c) => c.files[0] === 'src/content/loader.js').map((c) => c.target.tabId),
+    [2],
+    'вторая вкладка должна быть обработана, несмотря на сбой в первой',
+  );
+  assert.equal(harness.logs.length, 1, 'сбой обязан попасть в журнал');
+  assert.match(harness.logs[0], /вставка в открытую вкладку не удалась/);
+});
+
+test('вставка в открытые вкладки: без API scripting или tabs расширение работает как раньше', async () => {
+  const store = createStore(fakeArea());
+  await grant(store, NOW.toISOString());
+  const harness = injectHarness();
+  // Так выглядит браузер без scripting API (или стенд, который его не даёт):
+  // ошибки нет, вставки нет, человек перезагрузит страницу руками.
+  register(harness.runtime, { store, queue: null, alarms: null, storage: harness.storage, log: harness.log });
+  harness.change(consentChange('unset', 'granted'));
+  await tick();
+  assert.equal(harness.queries.length, 0);
+
+  // И если сам поиск вкладок падает (окно закрыли ровно в этот момент) — тоже не беда.
+  const broken = injectHarness();
+  broken.tabs.query = async () => {
+    throw new Error('окно закрыто');
+  };
+  register({ ...broken.runtime }, {
+    store,
+    queue: null,
+    alarms: null,
+    storage: broken.storage,
+    scripting: broken.scripting,
+    tabs: broken.tabs,
+    log: broken.log,
+  });
+  broken.change(consentChange('unset', 'granted'));
+  await tick();
+  assert.equal(broken.calls.length, 0);
+  assert.match(broken.logs.join(' '), /список открытых вкладок не получен/);
 });
